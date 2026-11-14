@@ -12,6 +12,10 @@
       * Cable  (EOS 6D and other cameras with a remote port) via 2x PC817
       * Bluetooth (EOS M50 and other BR-E1 compatible cameras): the XIAO acts
         like Canon's BR-E1 remote, no wires needed
+  - Two ways to control it from the phone:
+      * Phone app (Chrome on Android): https://sivimiron-prog.github.io/Smart--intervalometer/
+        connects over Bluetooth, install it from Chrome's menu
+      * Wi-Fi page: join "Smart-Intervalometer" and open http://192.168.4.1 (works on any phone)
   - Settings are saved in flash
 
   WIRING (per channel, use 2x PC817 optocouplers):
@@ -102,7 +106,7 @@ static const NimBLEUUID CANON_SVC ("00050000-0000-1000-0000-d8492fffa821");
 static const NimBLEUUID CANON_ID  ("00050002-0000-1000-0000-d8492fffa821");
 static const NimBLEUUID CANON_CTRL("00050003-0000-1000-0000-d8492fffa821");
 const uint8_t BLE_SHUTTER = 0x80, BLE_FOCUS = 0x40, BLE_IDLE = 0x0C;
-const char* BLE_NAME = "XIAO-Remote";
+const char* BLE_NAME = "Smart-Intervalometer";   // shown to the phone app and the camera
 
 NimBLEClient* bleClient = nullptr;
 NimBLERemoteCharacteristic* bleCtrl = nullptr;
@@ -390,9 +394,9 @@ load();setInterval(poll,1000);poll();
 
 void handleRoot() { server.send_P(200, "text/html", PAGE); }
 
-void handleGetConfig() {
-  char buf[320];
-  snprintf(buf, sizeof(buf),
+// ---------- Shared config/status (used by Wi-Fi page and Bluetooth app) ----------
+void configJson(char* buf, size_t n) {
+  snprintf(buf, n,
     "{\"intervalS\":%.2f,\"shots\":%u,\"delayS\":%.2f,\"focusMs\":%u,"
     "\"bulb\":%s,\"expStartS\":%.2f,\"expEndS\":%.2f,"
     "\"expRamp\":%s,\"holdShots\":%u,\"rampShots\":%u,\"useBle\":%s}",
@@ -400,41 +404,156 @@ void handleGetConfig() {
     cfg.bulb ? "true" : "false", cfg.expStartS, cfg.expEndS,
     cfg.expRamp ? "true" : "false", (unsigned)cfg.holdShots, (unsigned)cfg.rampShots,
     cfg.useBle ? "true" : "false");
-  server.send(200, "application/json", buf);
 }
 
-void handlePostConfig() {
-  if (state != IDLE) { server.send(409, "text/plain", "Stop the run first"); return; }
-  if (server.hasArg("intervalS")) cfg.intervalS = max(0.5f, server.arg("intervalS").toFloat());
-  if (server.hasArg("shots"))     cfg.shots = (uint32_t)max(0L, server.arg("shots").toInt());
-  if (server.hasArg("delayS"))    cfg.delayS = max(0.0f, server.arg("delayS").toFloat());
-  if (server.hasArg("focusMs"))   cfg.focusMs = (uint32_t)max(0L, server.arg("focusMs").toInt());
-  if (server.hasArg("bulb"))      cfg.bulb = server.arg("bulb").toInt() != 0;
-  if (server.hasArg("expStartS")) cfg.expStartS = max(0.1f, server.arg("expStartS").toFloat());
-  if (server.hasArg("expEndS"))   cfg.expEndS = max(0.1f, server.arg("expEndS").toFloat());
-  if (server.hasArg("expRamp"))   cfg.expRamp = server.arg("expRamp").toInt() != 0;
-  if (server.hasArg("holdShots")) cfg.holdShots = (uint32_t)max(0L, server.arg("holdShots").toInt());
-  if (server.hasArg("rampShots")) cfg.rampShots = (uint32_t)max(0L, server.arg("rampShots").toInt());
-  if (server.hasArg("useBle"))    cfg.useBle = server.arg("useBle").toInt() != 0;
-  saveSettings();
-  server.send(200, "text/plain", "OK");
-}
-
-void handleStatus() {
+void statusJson(char* buf, size_t n) {
   uint32_t now = millis();
   float nextS = 0;
   if (state == START_DELAY || state == WAIT_NEXT || state == PRE_FOCUS)
     nextS = ((int32_t)(nextShotAt - now) > 0) ? (nextShotAt - now) / 1000.0f : 0;
   float expS = (state == EXPOSING ? currentExpMs : exposureForShot(shotsTaken)) / 1000.0f;
   uint32_t elapsed = (state == IDLE) ? 0 : (now - runStartedAt) / 1000;
-  char buf[300];
-  snprintf(buf, sizeof(buf),
+  snprintf(buf, n,
     "{\"state\":\"%s\",\"taken\":%u,\"total\":%u,\"next\":%.1f,\"exp\":%.1f,\"bulb\":%s,\"elapsed\":%u,"
     "\"useBle\":%s,\"ble\":\"%s\"}",
     stateName(), (unsigned)shotsTaken, (unsigned)cfg.shots, nextS, expS,
     cfg.bulb ? "true" : "false", (unsigned)elapsed,
     cfg.useBle ? "true" : "false", pairRequested ? "Searching" : bleStatus.c_str());
+}
+
+// Apply settings from any source. get(name, value) returns true if the field was sent.
+template <typename Getter>
+void applyConfig(Getter get) {
+  String v;
+  if (get("intervalS", v)) cfg.intervalS = max(0.5f, v.toFloat());
+  if (get("shots", v))     cfg.shots = (uint32_t)max(0L, v.toInt());
+  if (get("delayS", v))    cfg.delayS = max(0.0f, v.toFloat());
+  if (get("focusMs", v))   cfg.focusMs = (uint32_t)max(0L, v.toInt());
+  if (get("bulb", v))      cfg.bulb = v.toInt() != 0;
+  if (get("expStartS", v)) cfg.expStartS = max(0.1f, v.toFloat());
+  if (get("expEndS", v))   cfg.expEndS = max(0.1f, v.toFloat());
+  if (get("expRamp", v))   cfg.expRamp = v.toInt() != 0;
+  if (get("holdShots", v)) cfg.holdShots = (uint32_t)max(0L, v.toInt());
+  if (get("rampShots", v)) cfg.rampShots = (uint32_t)max(0L, v.toInt());
+  if (get("useBle", v))    cfg.useBle = v.toInt() != 0;
+  saveSettings();
+}
+
+void handleGetConfig() {
+  char buf[320];
+  configJson(buf, sizeof(buf));
   server.send(200, "application/json", buf);
+}
+
+void handlePostConfig() {
+  if (state != IDLE) { server.send(409, "text/plain", "Stop the run first"); return; }
+  applyConfig([](const char* k, String& v) {
+    if (!server.hasArg(k)) return false;
+    v = server.arg(k);
+    return true;
+  });
+  server.send(200, "text/plain", "OK");
+}
+
+void handleStatus() {
+  char buf[300];
+  statusJson(buf, sizeof(buf));
+  server.send(200, "application/json", buf);
+}
+
+// ---------- Bluetooth link to the phone app (Nordic UART service) ----------
+// Commands from the app, one per write, newline optional:
+//   GET                      -> "C {config json}\n"
+//   SET k=v&k=v...           -> applies settings, replies "C {...}\n" (or "E Stop the run first\n")
+//   START | STOP | TEST | PAIR
+// The XIAO sends "S {status json}\n" every 500 ms while the app is connected.
+// Long messages arrive in several notifications; the app joins them up to "\n".
+static const NimBLEUUID NUS_SVC("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
+static const NimBLEUUID NUS_RX ("6e400002-b5a3-f393-e0a9-e50e24dcca9e");
+static const NimBLEUUID NUS_TX ("6e400003-b5a3-f393-e0a9-e50e24dcca9e");
+NimBLEServer* appServer = nullptr;
+NimBLECharacteristic* appTx = nullptr;
+volatile bool appConnected = false;
+String appCmd = "";
+volatile bool appCmdReady = false;
+uint32_t lastAppStatus = 0;
+
+class AppServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* s, NimBLEConnInfo& info) override {
+    appConnected = true;
+    s->updateConnParams(info.getConnHandle(), 12, 24, 0, 400);
+  }
+  void onDisconnect(NimBLEServer* s, NimBLEConnInfo& info, int reason) override {
+    appConnected = false;
+    NimBLEDevice::startAdvertising();
+  }
+};
+
+class AppRxCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
+    if (appCmdReady) return;              // previous command not handled yet
+    appCmd = String(c->getValue().c_str());
+    appCmd.trim();
+    appCmdReady = true;
+  }
+};
+
+void appSend(const char* prefix, const char* body) {
+  if (!appConnected || !appTx) return;
+  String msg = String(prefix) + " " + body + "\n";
+  const size_t chunk = 180;
+  for (size_t i = 0; i < msg.length(); i += chunk) {
+    String part = msg.substring(i, min(msg.length(), i + chunk));
+    appTx->setValue((const uint8_t*)part.c_str(), part.length());
+    appTx->notify();
+  }
+}
+
+void appSendConfig() { char b[320]; configJson(b, sizeof(b)); appSend("C", b); }
+void appSendStatus() { char b[300]; statusJson(b, sizeof(b)); appSend("S", b); }
+
+void handleAppCommand(String cmd) {
+  if (cmd == "GET") { appSendConfig(); return; }
+  if (cmd.startsWith("SET ")) {
+    if (state != IDLE) { appSend("E", "Stop the run first"); return; }
+    String q = cmd.substring(4);
+    applyConfig([&q](const char* k, String& v) {
+      String key = String(k) + "=";
+      int i = 0;
+      while (i < (int)q.length()) {
+        int amp = q.indexOf('&', i);
+        if (amp < 0) amp = q.length();
+        String pair = q.substring(i, amp);
+        if (pair.startsWith(key)) { v = pair.substring(key.length()); return true; }
+        i = amp + 1;
+      }
+      return false;
+    });
+    appSendConfig();
+    return;
+  }
+  if (cmd == "START") { startRun(); return; }
+  if (cmd == "STOP")  { stopRun();  return; }
+  if (cmd == "TEST")  { doTestShot(); return; }
+  if (cmd == "PAIR")  { if (state == IDLE) pairRequested = true; return; }
+  appSend("E", "Unknown command");
+}
+
+void setupAppLink() {
+  NimBLEDevice::setMTU(247);
+  appServer = NimBLEDevice::createServer();
+  appServer->setCallbacks(new AppServerCallbacks());
+  NimBLEService* svc = appServer->createService(NUS_SVC);
+  NimBLECharacteristic* rx = svc->createCharacteristic(NUS_RX, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  rx->setCallbacks(new AppRxCallbacks());
+  appTx = svc->createCharacteristic(NUS_TX, NIMBLE_PROPERTY::NOTIFY);
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  adv->setName(BLE_NAME);
+  NimBLEAdvertisementData scanResp;
+  scanResp.setCompleteServices(NUS_SVC);
+  adv->setScanResponseData(scanResp);
+  adv->enableScanResponse(true);
+  NimBLEDevice::startAdvertising();
 }
 
 void setup() {
@@ -453,6 +572,7 @@ void setup() {
   NimBLEDevice::setSecurityAuth(true, true, true);          // bond, like the BR-E1
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_YESNO);
   if (bleAddr.length() == 17) bleStatus = "Paired (not connected)";
+  setupAppLink();
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/config", HTTP_GET, handleGetConfig);
@@ -475,7 +595,14 @@ void loop() {
   server.handleClient();
   tick();
 
-  if (pairRequested) { blePair(); pairRequested = false; }
+  if (appCmdReady) { String c = appCmd; appCmdReady = false; handleAppCommand(c); }
+  if (appConnected && millis() - lastAppStatus > 500) { lastAppStatus = millis(); appSendStatus(); }
+
+  if (pairRequested) {
+    if (appConnected) appSendStatus();      // let the app show "Searching"
+    blePair();
+    pairRequested = false;
+  }
 
   // Bluetooth: (re)connect while a run is active, but never mid-exposure,
   // and only when the next shot is at least 3 s away
