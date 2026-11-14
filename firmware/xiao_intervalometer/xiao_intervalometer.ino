@@ -59,7 +59,6 @@ const char* AP_SSID = "Smart-Intervalometer";
 const char* AP_PASS = "timelapse";     // min 8 chars
 const int PIN_FOCUS   = D2;
 const int PIN_SHUTTER = D3;
-const uint32_t SHUTTER_PULSE_MS = 120;  // normal-mode press length
 const uint32_t MIN_GAP_MS = 1000;       // minimum idle between end of exposure and next shot
 
 // ---------- Settings ----------
@@ -75,6 +74,7 @@ struct Settings {
   uint32_t holdShots = 0;    // shots at start exposure before ramp begins
   uint32_t rampShots = 0;    // shots over which to ramp (0 = whole run)
   bool useBle = false;       // false = cable, true = Bluetooth (BR-E1 emulation)
+  uint32_t pressMs = 120;    // normal-mode shutter press length (longer for cable-to-Bluetooth adapters)
 } cfg;
 
 Preferences prefs;
@@ -195,7 +195,7 @@ void pressBoth() {
 }
 
 uint32_t exposureForShot(uint32_t i) {
-  if (!cfg.bulb) return SHUTTER_PULSE_MS;
+  if (!cfg.bulb) return cfg.pressMs;
   // Ramp length: explicit rampShots, else the rest of the run after the hold
   uint32_t ramp = cfg.rampShots;
   if (ramp == 0 && cfg.shots > cfg.holdShots) ramp = cfg.shots - cfg.holdShots;
@@ -228,6 +228,7 @@ void loadSettings() {
   cfg.holdShots = prefs.getUInt("hold", cfg.holdShots);
   cfg.rampShots = prefs.getUInt("ramp", cfg.rampShots);
   cfg.useBle    = prefs.getBool("ble", cfg.useBle);
+  cfg.pressMs   = prefs.getUInt("press", cfg.pressMs);
   bleAddr       = prefs.getString("bleaddr", "");
   bleAddrType   = prefs.getUChar("bletype", 0);
   prefs.end();
@@ -246,6 +247,7 @@ void saveSettings() {
   prefs.putUInt("hold", cfg.holdShots);
   prefs.putUInt("ramp", cfg.rampShots);
   prefs.putBool("ble", cfg.useBle);
+  prefs.putUInt("press", cfg.pressMs);
   prefs.end();
 }
 
@@ -352,6 +354,7 @@ button{width:100%;padding:clamp(14px,1.6vw,20px);font-size:inherit;border:0;bord
 <label>Shots (0 = ∞)<input id=shots type=number min=0></label>
 <label>Start delay (s)<input id=delayS type=number step=0.1 min=0></label>
 <label>Focus pre-press (ms)<input id=focusMs type=number min=0 step=50></label>
+<label>Shutter press (ms)<input id=pressMs type=number min=50 max=3000 step=50></label>
 <label>Bulb ramping<input id=bulb type=checkbox onchange=tb()></label>
 <label class=bulb>Start exposure (s)<input id=expStartS type=number step=0.1 min=0.1></label>
 <label class=bulb>End exposure (s)<input id=expEndS type=number step=0.1 min=0.1></label>
@@ -368,7 +371,7 @@ button{width:100%;padding:clamp(14px,1.6vw,20px);font-size:inherit;border:0;bord
 <button class=test onclick="save().then(()=>fetch('/test',{method:'POST'}))">Test shot</button>
 </div>
 <script>
-const F=['intervalS','shots','delayS','focusMs','expStartS','expEndS','holdShots','rampShots'];
+const F=['intervalS','shots','delayS','focusMs','pressMs','expStartS','expEndS','holdShots','rampShots'];
 function lk(){document.querySelector('.ble').style.display=link.value=='1'?'block':'none'}
 function tb(){document.querySelectorAll('.bulb').forEach(e=>e.style.display=bulb.checked?'flex':'none');est_()}
 function est_(){const n=+shots.value,i=+intervalS.value;let s='';
@@ -399,11 +402,11 @@ void configJson(char* buf, size_t n) {
   snprintf(buf, n,
     "{\"intervalS\":%.2f,\"shots\":%u,\"delayS\":%.2f,\"focusMs\":%u,"
     "\"bulb\":%s,\"expStartS\":%.2f,\"expEndS\":%.2f,"
-    "\"expRamp\":%s,\"holdShots\":%u,\"rampShots\":%u,\"useBle\":%s}",
+    "\"expRamp\":%s,\"holdShots\":%u,\"rampShots\":%u,\"useBle\":%s,\"pressMs\":%u}",
     cfg.intervalS, (unsigned)cfg.shots, cfg.delayS, (unsigned)cfg.focusMs,
     cfg.bulb ? "true" : "false", cfg.expStartS, cfg.expEndS,
     cfg.expRamp ? "true" : "false", (unsigned)cfg.holdShots, (unsigned)cfg.rampShots,
-    cfg.useBle ? "true" : "false");
+    cfg.useBle ? "true" : "false", (unsigned)cfg.pressMs);
 }
 
 void statusJson(char* buf, size_t n) {
@@ -436,6 +439,7 @@ void applyConfig(Getter get) {
   if (get("holdShots", v)) cfg.holdShots = (uint32_t)max(0L, v.toInt());
   if (get("rampShots", v)) cfg.rampShots = (uint32_t)max(0L, v.toInt());
   if (get("useBle", v))    cfg.useBle = v.toInt() != 0;
+  if (get("pressMs", v))   cfg.pressMs = (uint32_t)constrain(v.toInt(), 50L, 3000L);
   saveSettings();
 }
 

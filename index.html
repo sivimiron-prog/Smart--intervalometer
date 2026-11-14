@@ -63,6 +63,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <label>Shots (0 = ∞)<input id="shots" type="number" min="0"></label>
 <label>Start delay (s)<input id="delayS" type="number" step="0.1" min="0"></label>
 <label>Focus pre-press (ms)<input id="focusMs" type="number" min="0" step="50"></label>
+<label>Shutter press (ms)<input id="pressMs" type="number" min="50" max="3000" step="50"></label>
 <label>Bulb ramping<input id="bulb" type="checkbox"></label>
 <label class="bulb">Start exposure (s)<input id="expStartS" type="number" step="0.1" min="0.1"></label>
 <label class="bulb">End exposure (s)<input id="expEndS" type="number" step="0.1" min="0.1"></label>
@@ -81,11 +82,11 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <script>
 {
 const $ = id => document.getElementById(id);
-const F = ['intervalS','shots','delayS','focusMs','expStartS','expEndS','holdShots','rampShots'];
+const F = ['intervalS','shots','delayS','focusMs','pressMs','expStartS','expEndS','holdShots','rampShots'];
 const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const DEFAULTS = {intervalS:30,shots:200,delayS:3,focusMs:0,bulb:true,expStartS:0.5,expEndS:25,expRamp:true,holdShots:20,rampShots:160,useBle:false};
+const DEFAULTS = {intervalS:30,shots:200,delayS:3,focusMs:0,bulb:true,expStartS:0.5,expEndS:25,expRamp:true,holdShots:20,rampShots:160,useBle:false,pressMs:120};
 
 let mode = 'off';            // 'off' | 'ble' | 'demo'
 let dev = null, rxChar = null, rxBuf = '', writeChain = Promise.resolve();
@@ -110,7 +111,7 @@ function est(){
   $('est').innerHTML=s;
 }
 function fillForm(c){
-  F.forEach(f => $(f).value = c[f]);
+  F.forEach(f => $(f).value = c[f] ?? DEFAULTS[f]);
   $('bulb').checked=!!c.bulb; $('expRamp').checked=!!c.expRamp; $('link').value=c.useBle?'1':'0';
   lk(); tb();
 }
@@ -184,7 +185,7 @@ const demo = (() => {
   const SPD=10; let c={...DEFAULTS}, S={state:'Idle',taken:0,nextAt:0,exp:0,t0:0,end:0,test:false}, ble='Not paired', timers=[];
   const now=()=>performance.now()*SPD/1000;
   function expFor(i){
-    if(!c.bulb) return .12; const n=c.shots,h=c.holdShots; let r=c.rampShots; if(!r&&n>h) r=n-h;
+    if(!c.bulb) return c.pressMs/1000; const n=c.shots,h=c.holdShots; let r=c.rampShots; if(!r&&n>h) r=n-h;
     let t=i<h?0:(r<=1?1:(i-h)/(r-1)); if(!r) t=0; t=Math.min(1,t);
     const a=Math.max(.1,c.expStartS), b=Math.max(.1,c.expEndS);
     return c.expRamp ? a*Math.pow(b/a,t) : a+(b-a)*t;
