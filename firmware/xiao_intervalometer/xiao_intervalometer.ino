@@ -22,8 +22,8 @@
     D1  battery voltage (100k/100k divider)     D7  Genie input (2nd jack tip, 1k)
     D2  phototransistor TIL99 (lightning)        D9  SCL  TSL2591
     D3  button (to GND)                          D10 SDA  TSL2591
-    D4  FOCUS   -> 220R -> LTV-827S LED 1
-    D5  SHUTTER -> 220R -> LTV-827S LED 2
+    D4  FOCUS   -> 330R -> LTV-827S LED 1
+    D5  SHUTTER -> 330R -> LTV-827S LED 2
     (D0 = boot pin and D6 = serial TX are not used: D6 pulses at every power-up
      and would fire the camera)
 
