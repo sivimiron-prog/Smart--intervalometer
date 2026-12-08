@@ -1,94 +1,96 @@
 /*
-  XIAO ESP32-C3 Smart Intervalometer
-  ----------------------------------
-  - Creates its own Wi-Fi network; control everything from your phone's browser
-  - Normal mode (camera sets exposure) or Bulb-ramping mode (XIAO times exposure,
-    ramping from a start to an end exposure: sunset -> night)
-      * Ramp by stops (default): each shot is the same fraction of a stop brighter,
-        which matches how light fades. Or linear: same number of seconds per shot.
-      * Hold start for N shots, ramp over M shots, then hold at the end exposure
-  - Optional focus pre-press (wakes camera / AF before each shot)
-  - Two camera links, chosen on the web page:
-      * Cable  (EOS 6D and other cameras with a remote port) via 2x PC817
-      * Bluetooth (EOS M50 and other BR-E1 compatible cameras): the XIAO acts
-        like Canon's BR-E1 remote, no wires needed
-  - Two ways to control it from the phone:
-      * Phone app (Chrome on Android): https://sivimiron-prog.github.io/Smart--intervalometer/
-        connects over Bluetooth, install it from Chrome's menu
-      * Wi-Fi page: join "Smart-Intervalometer" and open http://192.168.4.1 (works on any phone)
-  - Settings are saved in flash
+  XIAO ESP32-C3 Smart Intervalometer  -  firmware for board v4b
+  --------------------------------------------------------------
+  Three modes:
+    * Interval  : classic timelapse, optional bulb ramping
+                  - Manual ramp : start -> end exposure over N shots
+                  - Auto ramp   : the TSL2591 light sensor measures the sky and the
+                                  exposure follows the light ("holy grail")
+    * Lightning : the phototransistor watches the sky and fires the camera on a flash
+    * Genie     : a Syrp Genie Mini II is the master; its shutter output goes into
+                  the second jack and every Genie pulse fires one (ramped) photo
+  Camera link : Cable (EOS 6D, via LTV-827S) or Bluetooth (EOS M50, acts like a BR-E1)
+  Control     : phone app over Bluetooth  https://sivimiron-prog.github.io/Smart--intervalometer/
+                or Wi-Fi "Smart-Intervalometer" (password timelapse) -> http://192.168.4.1
+  Button      : short press  = start / stop
+                hold 2 s     = power off (deep sleep). Press again to wake up.
+                3 quick presses = turn Wi-Fi back on
+  The XIAO also goes to sleep by itself after 30 min doing nothing, and when the
+  battery is empty.
 
-  WIRING (per channel, use 2x PC817 optocouplers):
-    XIAO D2 --[220R]--> PC817 #1 pin1 (anode)    PC817 #1 pin2 (cathode) --> XIAO GND
-    XIAO D3 --[220R]--> PC817 #2 pin1 (anode)    PC817 #2 pin2 (cathode) --> XIAO GND
-    PC817 #1 pin4 (collector) --> camera FOCUS     PC817 #1 pin3 (emitter) --> camera GND
-    PC817 #2 pin4 (collector) --> camera SHUTTER   PC817 #2 pin3 (emitter) --> camera GND
+  PINS (board v4b)
+    D1  battery voltage (100k/100k divider)     D7  Genie input (2nd jack tip, 1k)
+    D2  phototransistor TIL99 (lightning)        D9  SCL  TSL2591
+    D3  button (to GND)                          D10 SDA  TSL2591
+    D4  FOCUS   -> 220R -> LTV-827S LED 1
+    D5  SHUTTER -> 220R -> LTV-827S LED 2
+    (D0 = boot pin and D6 = serial TX are not used: D6 pulses at every power-up
+     and would fire the camera)
 
-  CABLE (EOS 6D): wire a 2.5mm jack (tip = shutter, ring = focus, sleeve = the
-    two PC817 emitters) and use a 2.5mm-to-N3 cable.
-    The EOS M50 has NO wired remote port: use Bluetooth mode instead.
-
-  BLUETOOTH PAIRING (EOS M50, once):
-    1. On the web page choose Camera link: Bluetooth, and Save
-    2. Camera: Menu > Wireless settings > Bluetooth function > Remote,
-       clear any old remote, then choose Pairing
-    3. Press "Pair camera" on the web page (scans up to 15 s)
-    4. For photos set the camera's drive mode to Self-timer/Remote
-    Turn off the camera's auto power off for long runs.
-
-  USE:
-    1. Power the XIAO (USB or LiPo on the BAT pads)
-    2. Join Wi-Fi "Smart-Intervalometer" (password: timelapse)
-    3. Open http://192.168.4.1
-    For bulb ramping: set the camera to BULB (M mode, shutter past 30s) and use
-    manual focus. Keep the interval at least 1.5 s longer than the longest
-    exposure so the camera can write the file.
-
-  Board: "XIAO_ESP32C3" (esp32 core by Espressif 3.x)
-  Library: NimBLE-Arduino 2.x (Library Manager)
-  Partition scheme: "Huge APP (3MB No OTA/1MB SPIFFS)" if the sketch is too big
+  Board: "XIAO_ESP32C3" (esp32 core 3.x) - Partition scheme: "Huge APP (3MB No OTA/1MB SPIFFS)"
+  Library: NimBLE-Arduino 2.x
 */
 
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
 #include <NimBLEDevice.h>
+#include <Wire.h>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
+
+// ---------- Pins ----------
+const int PIN_BAT     = D1;   // GPIO3
+const int PIN_PT      = D2;   // GPIO4
+const int PIN_BTN     = D3;   // GPIO5 (deep-sleep wake pin)
+const int PIN_FOCUS   = D4;   // GPIO6
+const int PIN_SHUTTER = D5;   // GPIO7
+const int PIN_GENIE   = D7;   // GPIO20
+const int PIN_SDA     = D10;  // GPIO10
+const int PIN_SCL     = D9;   // GPIO9
+const gpio_num_t GPIO_PT = GPIO_NUM_4, GPIO_BTN = GPIO_NUM_5;
 
 // ---------- Config ----------
 const char* AP_SSID = "Smart-Intervalometer";
-const char* AP_PASS = "timelapse";     // min 8 chars
-const int PIN_FOCUS   = D2;
-const int PIN_SHUTTER = D3;
-const uint32_t MIN_GAP_MS = 1000;       // minimum idle between end of exposure and next shot
+const char* AP_PASS = "timelapse";
+const uint32_t MIN_GAP_MS = 1000;          // idle time between end of exposure and next shot
+const uint32_t IDLE_SLEEP_MS = 30UL * 60 * 1000;
+const uint32_t LONG_PRESS_MS = 2000;
 
-// ---------- Settings ----------
+enum Mode { M_INTERVAL = 0, M_LIGHTNING = 1, M_GENIE = 2 };
+
 struct Settings {
+  uint8_t mode = M_INTERVAL;
   float intervalS = 5.0;
   uint32_t shots = 300;      // 0 = unlimited
   float delayS = 3.0;
   bool bulb = false;
   float expStartS = 1.0;
   float expEndS = 20.0;
-  uint32_t focusMs = 0;      // focus pre-press before each shot
-  bool expRamp = true;       // true = ramp by stops (exponential), false = linear seconds
-  uint32_t holdShots = 0;    // shots at start exposure before ramp begins
-  uint32_t rampShots = 0;    // shots over which to ramp (0 = whole run)
-  bool useBle = false;       // false = cable, true = Bluetooth (BR-E1 emulation)
-  uint32_t pressMs = 120;    // normal-mode shutter press length (longer for cable-to-Bluetooth adapters)
+  uint32_t focusMs = 0;
+  bool expRamp = true;       // manual ramp: by stops (true) or linear seconds
+  uint32_t holdShots = 0;
+  uint32_t rampShots = 0;
+  bool autoRamp = false;     // follow the light sensor instead of the manual ramp
+  float maxStepEv = 0.33;    // auto ramp: max change per shot, in stops
+  uint8_t sens = 5;          // lightning sensitivity 1..10
+  bool useBle = false;
+  uint32_t pressMs = 120;
+  bool wifiOn = true;
 } cfg;
 
 Preferences prefs;
 WebServer server(80);
 
 // ---------- Runtime state ----------
-enum State { IDLE, START_DELAY, PRE_FOCUS, EXPOSING, WAIT_NEXT };
+enum State { IDLE, START_DELAY, PRE_FOCUS, EXPOSING, WAIT_NEXT, ARMED };
 State state = IDLE;
-uint32_t shotsTaken = 0;
-uint32_t phaseStart = 0;      // millis when current phase began
-uint32_t nextShotAt = 0;      // millis of next shutter press
-uint32_t currentExpMs = 0;
-uint32_t runStartedAt = 0;
+uint32_t shotsTaken = 0, missed = 0;
+uint32_t phaseStart = 0, nextShotAt = 0, currentExpMs = 0, runStartedAt = 0;
+uint32_t armAt = 0;                 // trigger modes: ignore triggers before this time
+uint32_t lastActivity = 0;          // for auto power-off
 bool testShot = false;
+bool wifiDirty = false;
 
 const char* stateName() {
   switch (state) {
@@ -97,6 +99,7 @@ const char* stateName() {
     case PRE_FOCUS: return "Focusing";
     case EXPOSING: return "Exposing";
     case WAIT_NEXT: return "Waiting";
+    case ARMED: return cfg.mode == M_LIGHTNING ? "Watching sky" : "Waiting for Genie";
   }
   return "?";
 }
@@ -187,28 +190,167 @@ void releaseAll() {
   digitalWrite(PIN_FOCUS, LOW); digitalWrite(PIN_SHUTTER, LOW);
   if (cfg.useBle && bleConnected()) bleSendState();
 }
-// Press focus+shutter together (one Bluetooth write instead of two)
 void pressBoth() {
   focusOn = shutterOn = true;
   digitalWrite(PIN_FOCUS, HIGH); digitalWrite(PIN_SHUTTER, HIGH);
   bleSendState();
 }
 
-uint32_t exposureForShot(uint32_t i) {
-  if (!cfg.bulb) return cfg.pressMs;
-  // Ramp length: explicit rampShots, else the rest of the run after the hold
+// ---------- TSL2591 light sensor (Waveshare TSL25911 module) ----------
+const uint8_t TSL_ADDR = 0x29;
+const uint8_t TSL_GAIN[4]  = {0x00, 0x10, 0x20, 0x30};
+const float   TSL_GAINF[4] = {1, 25, 428, 9876};
+const uint8_t TSL_ATIME = 0x01;            // 200 ms integration
+bool tslOk = false;
+uint8_t tslGain = 1;
+uint32_t tslNextRead = 0;
+float logLux = 0, lux = 0;                 // smoothed
+bool luxValid = false;
+
+bool tslWrite(uint8_t reg, uint8_t v) {
+  Wire.beginTransmission(TSL_ADDR);
+  Wire.write(0xA0 | reg); Wire.write(v);
+  return Wire.endTransmission() == 0;
+}
+bool tslRead(uint8_t reg, uint8_t* buf, uint8_t n) {
+  Wire.beginTransmission(TSL_ADDR);
+  Wire.write(0xA0 | reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(TSL_ADDR, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
+  return true;
+}
+void tslSetGain() { tslWrite(0x01, TSL_GAIN[tslGain] | TSL_ATIME); tslNextRead = millis() + 450; }
+void tslBegin() {
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(100000);
+  uint8_t id = 0;
+  tslOk = tslRead(0x12, &id, 1) && id == 0x50;
+  if (!tslOk) return;
+  tslWrite(0x00, 0x03);                    // power on + ALS
+  tslSetGain();
+}
+void tslPowerDown() { if (tslOk) tslWrite(0x00, 0x00); }
+
+void tslPoll() {
+  if (!tslOk || (int32_t)(millis() - tslNextRead) < 0) return;
+  tslNextRead = millis() + 250;
+  uint8_t d[4];
+  if (!tslRead(0x14, d, 4)) return;
+  uint16_t c0 = d[0] | (d[1] << 8), c1 = d[2] | (d[3] << 8);
+  // auto gain: keep the reading in the useful range
+  if (c0 > 60000 && tslGain > 0) { tslGain--; tslSetGain(); return; }
+  if (c0 < 300 && tslGain < 3)   { tslGain++; tslSetGain(); return; }
+  float cpl = (200.0f * TSL_GAINF[tslGain]) / 408.0f;
+  float l = (c0 == 0) ? 0 : ((float)c0 - c1) * (1.0f - (float)c1 / c0) / cpl;
+  if (l < 0.0001f) l = 0.0001f;
+  float lg = logf(l);
+  if (!luxValid) { logLux = lg; luxValid = true; }
+  else logLux += 0.3f * (lg - logLux);     // ~1 s smoothing, in stops
+  lux = expf(logLux);
+}
+
+// ---------- Phototransistor (lightning) + battery, sampled in their own task ----------
+volatile int ptRaw = 0;                    // 0..4095, lower = brighter
+volatile uint32_t batMv = 0;
+volatile bool lightRun = false;            // lightning mode active
+volatile bool lightArmed = false;          // ready to fire
+volatile bool lightHit = false;
+volatile uint32_t lightHitAt = 0;
+volatile int lightThr = 165;
+volatile bool lightCable = true;
+
+void sensorTask(void*) {
+  analogRead(PIN_PT);                      // first read sets the pin up for the ADC...
+  gpio_pulldown_dis(GPIO_PT);
+  gpio_pullup_en(GPIO_PT);                 // ...then turn the internal pull-up back on
+  float base = analogRead(PIN_PT);
+  uint32_t nextBat = 0;
+  for (;;) {
+    int v = (analogRead(PIN_PT) + analogRead(PIN_PT)) / 2;
+    ptRaw = v;
+    if (lightRun) {
+      float drop = base - v;
+      if (lightArmed && drop > lightThr) {
+        if (lightCable) digitalWrite(PIN_SHUTTER, HIGH);   // fire right now, focus is already held
+        lightArmed = false;
+        lightHitAt = millis();
+        lightHit = true;
+      }
+      base += (v - base) * (drop > lightThr ? 0.002f : 0.01f);
+      vTaskDelay(1);                                       // ~1000 samples per second
+    } else {
+      base = v;
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if ((int32_t)(millis() - nextBat) >= 0) {
+      nextBat = millis() + 5000;
+      uint32_t s = 0;
+      for (int i = 0; i < 8; i++) s += analogReadMilliVolts(PIN_BAT);
+      batMv = s / 8 * 2;                                   // 100k/100k divider
+    }
+  }
+}
+
+int batPercent(uint32_t mv) {
+  static const uint16_t T[][2] = {{4200,100},{4100,90},{4000,78},{3900,63},{3800,45},
+                                  {3750,32},{3700,20},{3650,12},{3600,6},{3500,2},{3300,0}};
+  if (mv >= T[0][0]) return 100;
+  for (int i = 1; i < 11; i++)
+    if (mv >= T[i][0])
+      return T[i][1] + (int)((mv - T[i][0]) * (T[i-1][1] - T[i][1]) / (T[i-1][0] - T[i][0]));
+  return 0;
+}
+
+// ---------- Genie input ----------
+volatile bool genieHit = false;
+volatile uint32_t genieAt = 0, geniePeriod = 0;
+void IRAM_ATTR genieIsr() {
+  uint32_t t = millis();
+  if (t - genieAt < 50) return;            // debounce
+  if (genieAt) geniePeriod = t - genieAt;
+  genieAt = t;
+  genieHit = true;
+}
+
+// ---------- Exposure ----------
+float refLux = 0, lastExpS = 1;
+bool autoActive = false;
+
+float schedExpS(uint32_t i) {
   uint32_t ramp = cfg.rampShots;
   if (ramp == 0 && cfg.shots > cfg.holdShots) ramp = cfg.shots - cfg.holdShots;
   float t;
-  if (i < cfg.holdShots) t = 0;                         // holding at start
+  if (i < cfg.holdShots) t = 0;
   else if (ramp <= 1) t = 1;
   else t = (float)(i - cfg.holdShots) / (float)(ramp - 1);
-  if (ramp == 0) t = 0;                                  // unlimited run, no ramp length
-  if (t > 1) t = 1;                                      // after ramp: hold at end
+  if (ramp == 0) t = 0;
+  if (t > 1) t = 1;
   float e0 = max(0.1f, cfg.expStartS), e1 = max(0.1f, cfg.expEndS);
-  float e = cfg.expRamp ? e0 * powf(e1 / e0, t)          // equal stops per shot
-                        : e0 + (e1 - e0) * t;            // equal seconds per shot
-  if (e < 0.1f) e = 0.1f;
+  float e = cfg.expRamp ? e0 * powf(e1 / e0, t) : e0 + (e1 - e0) * t;
+  return max(0.1f, e);
+}
+
+// Longest exposure that still leaves the camera time to save the photo
+float maxExpS() {
+  float m = max(0.1f, cfg.expEndS);
+  if (cfg.mode == M_INTERVAL) m = min(m, cfg.intervalS - 1.5f);
+  else if (cfg.mode == M_GENIE && geniePeriod > 0) m = min(m, geniePeriod / 1000.0f - 1.5f);
+  return max(0.1f, m);
+}
+
+// Auto ramp: exposure follows the light, at most maxStepEv per shot
+float autoExpS() {
+  if (!luxValid || refLux <= 0) return lastExpS;
+  float t = cfg.expStartS * refLux / lux;
+  float k = powf(2.0f, cfg.maxStepEv);
+  t = constrain(t, lastExpS / k, lastExpS * k);
+  return constrain(t, 0.1f, maxExpS());
+}
+
+uint32_t exposureMs(uint32_t i) {
+  if (cfg.mode == M_LIGHTNING || !cfg.bulb) return cfg.pressMs;
+  float e = (cfg.autoRamp && autoActive) ? autoExpS() : schedExpS(i);
   return (uint32_t)(e * 1000.0f);
 }
 
@@ -217,6 +359,7 @@ uint32_t intervalMs() { return (uint32_t)(cfg.intervalS * 1000.0f); }
 // ---------- Persistence ----------
 void loadSettings() {
   prefs.begin("ivm", true);
+  cfg.mode      = prefs.getUChar("mode", cfg.mode);
   cfg.intervalS = prefs.getFloat("int", cfg.intervalS);
   cfg.shots     = prefs.getUInt("shots", cfg.shots);
   cfg.delayS    = prefs.getFloat("delay", cfg.delayS);
@@ -227,15 +370,21 @@ void loadSettings() {
   cfg.expRamp   = prefs.getBool("expr", cfg.expRamp);
   cfg.holdShots = prefs.getUInt("hold", cfg.holdShots);
   cfg.rampShots = prefs.getUInt("ramp", cfg.rampShots);
+  cfg.autoRamp  = prefs.getBool("auto", cfg.autoRamp);
+  cfg.maxStepEv = prefs.getFloat("step", cfg.maxStepEv);
+  cfg.sens      = prefs.getUChar("sens", cfg.sens);
   cfg.useBle    = prefs.getBool("ble", cfg.useBle);
   cfg.pressMs   = prefs.getUInt("press", cfg.pressMs);
+  cfg.wifiOn    = prefs.getBool("wifi", cfg.wifiOn);
   bleAddr       = prefs.getString("bleaddr", "");
   bleAddrType   = prefs.getUChar("bletype", 0);
   prefs.end();
+  if (cfg.mode > M_GENIE) cfg.mode = M_INTERVAL;
 }
 
 void saveSettings() {
   prefs.begin("ivm", false);
+  prefs.putUChar("mode", cfg.mode);
   prefs.putFloat("int", cfg.intervalS);
   prefs.putUInt("shots", cfg.shots);
   prefs.putFloat("delay", cfg.delayS);
@@ -246,42 +395,77 @@ void saveSettings() {
   prefs.putBool("expr", cfg.expRamp);
   prefs.putUInt("hold", cfg.holdShots);
   prefs.putUInt("ramp", cfg.rampShots);
+  prefs.putBool("auto", cfg.autoRamp);
+  prefs.putFloat("step", cfg.maxStepEv);
+  prefs.putUChar("sens", cfg.sens);
   prefs.putBool("ble", cfg.useBle);
   prefs.putUInt("press", cfg.pressMs);
+  prefs.putBool("wifi", cfg.wifiOn);
   prefs.end();
 }
 
 // ---------- Control ----------
+void armTrigger(uint32_t delayMs) {
+  state = ARMED;
+  armAt = millis() + delayMs;
+  genieHit = false;
+  lightHit = false;
+  if (cfg.mode == M_LIGHTNING) {
+    if (!cfg.useBle) { focusOn = true; digitalWrite(PIN_FOCUS, HIGH); }  // half-press: less shutter lag
+    lightThr = 15 + (10 - constrain(cfg.sens, 1, 10)) * 30;
+    lightCable = !cfg.useBle;
+    lightRun = true;
+  }
+}
+
 void startRun() {
   releaseAll();
-  shotsTaken = 0;
+  shotsTaken = 0; missed = 0;
   testShot = false;
-  runStartedAt = millis();
-  phaseStart = millis();
+  runStartedAt = phaseStart = lastActivity = millis();
+  geniePeriod = 0; genieAt = 0;
+  autoActive = cfg.bulb && cfg.autoRamp && tslOk && luxValid;
+  refLux = lux;
+  lastExpS = max(0.1f, cfg.expStartS);
   nextShotAt = millis() + (uint32_t)(cfg.delayS * 1000.0f);
   state = START_DELAY;
 }
 
 void stopRun() {
+  lightRun = false; lightArmed = false;
   releaseAll();
   state = IDLE;
   testShot = false;
+  lastActivity = millis();
 }
 
 void doTestShot() {
   if (state != IDLE) return;
   testShot = true;
-  currentExpMs = exposureForShot(0);
+  currentExpMs = exposureMs(0);
   nextShotAt = millis() + cfg.focusMs;
   if (cfg.focusMs > 0) { focus(true); state = PRE_FOCUS; }
   else { pressBoth(); phaseStart = millis(); state = EXPOSING; }
 }
 
 void beginExposure() {
-  currentExpMs = exposureForShot(shotsTaken);
+  currentExpMs = exposureMs(shotsTaken);
+  if (autoActive) lastExpS = currentExpMs / 1000.0f;
   pressBoth();
   phaseStart = millis();
   state = EXPOSING;
+}
+
+void endExposure(uint32_t now) {
+  releaseAll();
+  if (testShot) { testShot = false; state = IDLE; return; }
+  shotsTaken++;
+  if (cfg.shots != 0 && shotsTaken >= cfg.shots) { stopRun(); return; }
+  if (cfg.mode != M_INTERVAL) { armTrigger(300); return; }
+  uint32_t grid = nextShotAt + intervalMs();
+  uint32_t earliest = now + MIN_GAP_MS + cfg.focusMs;
+  nextShotAt = ((int32_t)(grid - earliest) >= 0) ? grid : earliest;
+  state = WAIT_NEXT;
 }
 
 void tick() {
@@ -290,8 +474,12 @@ void tick() {
     case IDLE: break;
 
     case START_DELAY:
-    case WAIT_NEXT: {
-      // time to start focus pre-press?
+      if (cfg.mode != M_INTERVAL) {
+        if ((int32_t)(now - nextShotAt) >= 0) armTrigger(0);
+        break;
+      }
+      [[fallthrough]];
+    case WAIT_NEXT:
       if (cfg.focusMs > 0 && (int32_t)(now - (nextShotAt - cfg.focusMs)) >= 0) {
         focus(true);
         state = PRE_FOCUS;
@@ -299,7 +487,6 @@ void tick() {
         beginExposure();
       }
       break;
-    }
 
     case PRE_FOCUS:
       if ((int32_t)(now - nextShotAt) >= 0) {
@@ -309,18 +496,80 @@ void tick() {
       break;
 
     case EXPOSING:
-      if (now - phaseStart >= currentExpMs) {
-        releaseAll();
-        if (testShot) { testShot = false; state = IDLE; break; }
-        shotsTaken++;
-        if (cfg.shots != 0 && shotsTaken >= cfg.shots) { state = IDLE; break; }
-        // schedule next shot on a fixed grid, but never closer than MIN_GAP_MS
-        uint32_t grid = nextShotAt + intervalMs();
-        uint32_t earliest = now + MIN_GAP_MS + cfg.focusMs;
-        nextShotAt = ((int32_t)(grid - earliest) >= 0) ? grid : earliest;
-        state = WAIT_NEXT;
+      if (now - phaseStart >= currentExpMs) endExposure(now);
+      break;
+
+    case ARMED:
+      if (cfg.mode == M_LIGHTNING) {
+        if (!lightArmed && !lightHit && (int32_t)(now - armAt) >= 0) lightArmed = true;
+        if (lightHit) {
+          lightHit = false;
+          currentExpMs = cfg.pressMs;
+          phaseStart = lightHitAt;
+          if (cfg.useBle) pressBoth();
+          else shutterOn = true;            // the sensor task already closed the shutter line
+          state = EXPOSING;
+          lastActivity = now;
+        }
+      } else if (genieHit) {
+        genieHit = false;
+        if ((int32_t)(genieAt - armAt) >= 0) { beginExposure(); lastActivity = now; }
       }
       break;
+  }
+  // a Genie pulse while the camera is still busy = missed photo
+  if (cfg.mode == M_GENIE && genieHit && state == EXPOSING) { genieHit = false; missed++; }
+}
+
+// ---------- Button and power ----------
+bool btnWasDown = false, btnIgnore = false, btnLong = false;
+uint32_t btnDownAt = 0, btnUpAt = 0, btnEdgeAt = 0;
+uint8_t clicks = 0;
+void appSend(const char* prefix, const char* body);
+
+void goToSleep() {
+  stopRun();
+  appSend("E", "Going to sleep");
+  delay(100);
+  while (digitalRead(PIN_BTN) == LOW) delay(10);   // wait until the button is released
+  delay(50);
+  tslPowerDown();
+  WiFi.mode(WIFI_OFF);
+  gpio_pulldown_dis(GPIO_BTN);
+  gpio_pullup_en(GPIO_BTN);
+  gpio_hold_en(GPIO_BTN);                          // keep the pull-up during sleep
+  esp_deep_sleep_enable_gpio_wakeup(1ULL << GPIO_BTN, ESP_GPIO_WAKEUP_GPIO_LOW);
+  esp_deep_sleep_start();
+}
+
+void handleButton() {
+  uint32_t now = millis();
+  bool down = digitalRead(PIN_BTN) == LOW;
+  if (btnIgnore) { if (!down) btnIgnore = false; btnWasDown = down; return; }  // the press that woke us
+  if (down != btnWasDown) {
+    if (now - btnEdgeAt < 30) return;              // debounce
+    btnEdgeAt = now;
+    if (down) { btnDownAt = now; btnLong = false; }
+    else if (!btnLong) { clicks++; btnUpAt = now; }
+    btnWasDown = down;
+    lastActivity = now;
+  }
+  if (down && !btnLong && now - btnDownAt > LONG_PRESS_MS) { btnLong = true; clicks = 0; goToSleep(); }
+  if (!down && clicks && now - btnUpAt > 400) {
+    if (clicks == 1) { if (state == IDLE) startRun(); else stopRun(); }
+    else if (clicks >= 3 && !cfg.wifiOn) { cfg.wifiOn = true; saveSettings(); wifiDirty = true; }
+    clicks = 0;
+  }
+}
+
+void applyWifi() {
+  if (cfg.wifiOn && WiFi.getMode() == WIFI_OFF) {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASS);
+    WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  } else if (!cfg.wifiOn && WiFi.getMode() != WIFI_OFF) {
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_OFF);
   }
 }
 
@@ -334,33 +583,38 @@ h1{font-size:clamp(22px,3vw,34px);margin:0 0 16px}
 .card{background:#1d1d1d;border-radius:14px;padding:clamp(14px,2vw,24px);margin-bottom:clamp(12px,1.5vw,18px)}
 label{display:flex;justify-content:space-between;align-items:center;margin:10px 0;gap:10px}
 select,input{width:clamp(110px,14vw,180px);padding:10px;border-radius:8px;border:1px solid #444;background:#000;color:#eee;font-size:inherit}
-input[type=checkbox]{width:28px;height:28px}
+input[type=checkbox]{width:28px;height:28px}input[type=range]{padding:0}
 button{width:100%;padding:clamp(14px,1.6vw,20px);font-size:inherit;border:0;border-radius:10px;margin-top:8px;color:#fff}
 .btns{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.btns button{margin:0}
 @media(min-width:800px){.grid{display:grid;grid-template-columns:1fr 1fr;column-gap:40px}}
 .go{background:#2e7d32}.stop{background:#c62828}.test{background:#455a64}.save{background:#1565c0}
 #st{font-size:clamp(24px,4vw,44px);font-weight:600}.sub{color:#aaa;font-size:.85em;margin-top:4px;line-height:1.5}
-.bulb,.ble{display:none}
+.ble,.bulb,.man,.aut,.lt,.iv,.nl{display:none}
 </style></head><body>
 <h1>Smart Intervalometer</h1>
-<div class=card><div id=st>…</div><div class=sub id=info></div></div>
+<div class=card><div id=st>…</div><div class=sub id=info></div><div class=sub id=meas></div></div>
 <div class=card>
-<label>Camera link<select id=link onchange=lk()><option value=0>Cable</option><option value=1>Bluetooth</option></select></label>
+<label>Mode<select id=mode onchange=vis()><option value=0>Interval</option><option value=1>Lightning</option><option value=2>Genie sync</option></select></label>
+<label>Camera link<select id=link onchange=vis()><option value=0>Cable</option><option value=1>Bluetooth</option></select></label>
 <div class=ble><div class=sub id=bles></div>
 <button class=test onclick="save().then(()=>fetch('/pair',{method:'POST'}))">Pair camera</button>
 <div class=sub>Camera: Wireless settings › Bluetooth › Remote › Pairing, then press Pair.</div></div>
 <div class=grid>
-<label>Interval (s)<input id=intervalS type=number step=0.1 min=0.5></label>
+<label class=iv>Interval (s)<input id=intervalS type=number step=0.1 min=0.5></label>
 <label>Shots (0 = ∞)<input id=shots type=number min=0></label>
 <label>Start delay (s)<input id=delayS type=number step=0.1 min=0></label>
-<label>Focus pre-press (ms)<input id=focusMs type=number min=0 step=50></label>
+<label class=iv>Focus pre-press (ms)<input id=focusMs type=number min=0 step=50></label>
 <label>Shutter press (ms)<input id=pressMs type=number min=50 max=3000 step=50></label>
-<label>Bulb ramping<input id=bulb type=checkbox onchange=tb()></label>
+<label class=lt><span>Sensitivity <b id=sv></b></span><input id=sens type=range min=1 max=10 oninput=sv.textContent=value></label>
+<label class=nl>Bulb ramping<input id=bulb type=checkbox onchange=vis()></label>
+<label class=bulb>Auto ramp (light sensor)<input id=autoRamp type=checkbox onchange=vis()></label>
 <label class=bulb>Start exposure (s)<input id=expStartS type=number step=0.1 min=0.1></label>
-<label class=bulb>End exposure (s)<input id=expEndS type=number step=0.1 min=0.1></label>
-<label class=bulb>Hold start for (shots)<input id=holdShots type=number min=0></label>
-<label class=bulb>Ramp over (shots, 0 = rest)<input id=rampShots type=number min=0></label>
-<label class=bulb>Ramp by stops<input id=expRamp type=checkbox onchange=est_()></label>
+<label class=bulb>Longest exposure (s)<input id=expEndS type=number step=0.1 min=0.1></label>
+<label class=aut>Max change per shot (stops)<input id=maxStepEv type=number step=0.05 min=0.05 max=2></label>
+<label class=man>Hold start for (shots)<input id=holdShots type=number min=0></label>
+<label class=man>Ramp over (shots, 0 = rest)<input id=rampShots type=number min=0></label>
+<label class=man>Ramp by stops<input id=expRamp type=checkbox onchange=est_()></label>
+<label>Wi-Fi on<input id=wifiOn type=checkbox></label>
 </div>
 <div class=sub id=est></div>
 <button class=save onclick=save()>Save settings</button>
@@ -371,27 +625,36 @@ button{width:100%;padding:clamp(14px,1.6vw,20px);font-size:inherit;border:0;bord
 <button class=test onclick="save().then(()=>fetch('/test',{method:'POST'}))">Test shot</button>
 </div>
 <script>
-const F=['intervalS','shots','delayS','focusMs','pressMs','expStartS','expEndS','holdShots','rampShots'];
-function lk(){document.querySelector('.ble').style.display=link.value=='1'?'block':'none'}
-function tb(){document.querySelectorAll('.bulb').forEach(e=>e.style.display=bulb.checked?'flex':'none');est_()}
-function est_(){const n=+shots.value,i=+intervalS.value;let s='';
- if(n>0){const t=n*i;s=`Run time ≈ ${Math.floor(t/3600)}h ${Math.round(t%3600/60)}m · ${(n/25).toFixed(1)} s of video @25fps`}
- if(bulb.checked){const a=Math.max(.1,+expStartS.value),b=Math.max(.1,+expEndS.value);
-  const r=+rampShots.value||Math.max(0,n-(+holdShots.value));const st=Math.log2(b/a);
-  if(r>1)s+=`<br>Ramp: ${st.toFixed(1)} stops over ${r} shots (${(r*i/60).toFixed(0)} min)`+
-   (expRamp.checked?` · ${(st/(r-1)*3).toFixed(2)} thirds of a stop per shot`:'');
-  if(Math.max(a,b)+1.5>i)s+='<br>⚠ Interval is too short for the longest exposure'}
+const F=['intervalS','shots','delayS','focusMs','pressMs','expStartS','expEndS','holdShots','rampShots','maxStepEv','sens'];
+const B=['bulb','expRamp','autoRamp','wifiOn'];
+function show(c,on,d){document.querySelectorAll('.'+c).forEach(e=>e.style.display=on?(d||'flex'):'none')}
+function vis(){const m=+mode.value,b=bulb.checked&&m!=1;
+ show('ble',link.value=='1','block');show('iv',m==0);show('lt',m==1);show('nl',m!=1);
+ show('bulb',b);show('aut',b&&autoRamp.checked);show('man',b&&!autoRamp.checked);est_()}
+function est_(){const n=+shots.value,i=+intervalS.value,m=+mode.value;let s='';
+ if(m==1)s='Hold focus is on while watching. Use manual focus. Works best at dusk and night.';
+ if(m==2)s='Set the Genie exposure time longer than your longest exposure.';
+ if(m==0&&n>0){const t=n*i;s=`Run time ≈ ${Math.floor(t/3600)}h ${Math.round(t%3600/60)}m · ${(n/25).toFixed(1)} s of video @25fps`}
+ if(bulb.checked&&m!=1){const a=Math.max(.1,+expStartS.value),b=Math.max(.1,+expEndS.value);
+  if(autoRamp.checked)s+='<br>Auto ramp: the exposure follows the light sensor, from the start exposure up to the longest.';
+  else{const r=+rampShots.value||Math.max(0,n-(+holdShots.value));const st=Math.log2(b/a);
+  if(r>1)s+=`<br>Ramp: ${st.toFixed(1)} stops over ${r} shots`+(expRamp.checked?` · ${(st/(r-1)*3).toFixed(2)} thirds of a stop per shot`:'')}
+  if(m==0&&Math.max(a,b)+1.5>i)s+='<br>⚠ Interval is too short for the longest exposure'}
  est.innerHTML=s}
-F.forEach(f=>document.getElementById(f).oninput=est_);
+F.forEach(f=>document.getElementById(f).addEventListener('input',est_));
 async function load(){const c=await (await fetch('/config')).json();
- F.forEach(f=>document.getElementById(f).value=c[f]);bulb.checked=c.bulb;expRamp.checked=c.expRamp;link.value=c.useBle?'1':'0';lk();tb()}
+ F.forEach(f=>document.getElementById(f).value=c[f]);B.forEach(f=>document.getElementById(f).checked=c[f]);
+ mode.value=c.mode;link.value=c.useBle?'1':'0';sv.textContent=c.sens;vis()}
 function save(){const p=new URLSearchParams();F.forEach(f=>p.append(f,document.getElementById(f).value));
- p.append('bulb',bulb.checked?1:0);p.append('expRamp',expRamp.checked?1:0);p.append('useBle',link.value);return fetch('/config',{method:'POST',body:p})}
+ B.forEach(f=>p.append(f,document.getElementById(f).checked?1:0));p.append('useBle',link.value);p.append('mode',mode.value);
+ return fetch('/config',{method:'POST',body:p})}
 async function poll(){try{const s=await (await fetch('/status')).json();
  st.textContent=s.state;let t=`Shots: ${s.taken}${s.total?' / '+s.total:''}`;
- if(s.state!='Idle'){t+=` · Next in ${s.next.toFixed(1)} s`;if(s.bulb)t+=` · Exp ${s.exp.toFixed(1)} s`;
- t+=` · Elapsed ${Math.floor(s.elapsed/60)}m ${s.elapsed%60}s`}
- if(s.useBle)t+=` · Bluetooth: ${s.ble}`;info.textContent=t;bles.textContent='Bluetooth: '+s.ble}catch(e){st.textContent='Disconnected'}}
+ if(s.state!='Idle'){if(s.next>0)t+=` · Next in ${s.next.toFixed(1)} s`;if(s.bulb)t+=` · Exp ${s.exp.toFixed(1)} s`;
+ if(s.missed)t+=` · Missed ${s.missed}`;t+=` · Elapsed ${Math.floor(s.elapsed/60)}m ${s.elapsed%60}s`}
+ if(s.useBle)t+=` · Bluetooth: ${s.ble}`;info.textContent=t;bles.textContent='Bluetooth: '+s.ble;
+ meas.textContent=`Battery ${s.bat}% (${(s.mv/1000).toFixed(2)} V) · Light sensor ${s.lux<0?'not found':(s.lux<100?s.lux.toPrecision(2):Math.round(s.lux))+' lux'} · Sky ${s.pt}%`}
+ catch(e){st.textContent='Disconnected'}}
 load();setInterval(poll,1000);poll();
 </script></body></html>)HTML";
 
@@ -400,13 +663,15 @@ void handleRoot() { server.send_P(200, "text/html", PAGE); }
 // ---------- Shared config/status (used by Wi-Fi page and Bluetooth app) ----------
 void configJson(char* buf, size_t n) {
   snprintf(buf, n,
-    "{\"intervalS\":%.2f,\"shots\":%u,\"delayS\":%.2f,\"focusMs\":%u,"
+    "{\"mode\":%u,\"intervalS\":%.2f,\"shots\":%u,\"delayS\":%.2f,\"focusMs\":%u,"
     "\"bulb\":%s,\"expStartS\":%.2f,\"expEndS\":%.2f,"
-    "\"expRamp\":%s,\"holdShots\":%u,\"rampShots\":%u,\"useBle\":%s,\"pressMs\":%u}",
-    cfg.intervalS, (unsigned)cfg.shots, cfg.delayS, (unsigned)cfg.focusMs,
+    "\"expRamp\":%s,\"holdShots\":%u,\"rampShots\":%u,\"autoRamp\":%s,\"maxStepEv\":%.2f,"
+    "\"sens\":%u,\"useBle\":%s,\"pressMs\":%u,\"wifiOn\":%s}",
+    cfg.mode, cfg.intervalS, (unsigned)cfg.shots, cfg.delayS, (unsigned)cfg.focusMs,
     cfg.bulb ? "true" : "false", cfg.expStartS, cfg.expEndS,
     cfg.expRamp ? "true" : "false", (unsigned)cfg.holdShots, (unsigned)cfg.rampShots,
-    cfg.useBle ? "true" : "false", (unsigned)cfg.pressMs);
+    cfg.autoRamp ? "true" : "false", cfg.maxStepEv, cfg.sens,
+    cfg.useBle ? "true" : "false", (unsigned)cfg.pressMs, cfg.wifiOn ? "true" : "false");
 }
 
 void statusJson(char* buf, size_t n) {
@@ -414,20 +679,25 @@ void statusJson(char* buf, size_t n) {
   float nextS = 0;
   if (state == START_DELAY || state == WAIT_NEXT || state == PRE_FOCUS)
     nextS = ((int32_t)(nextShotAt - now) > 0) ? (nextShotAt - now) / 1000.0f : 0;
-  float expS = (state == EXPOSING ? currentExpMs : exposureForShot(shotsTaken)) / 1000.0f;
+  float expS = (state == EXPOSING ? currentExpMs : exposureMs(shotsTaken)) / 1000.0f;
   uint32_t elapsed = (state == IDLE) ? 0 : (now - runStartedAt) / 1000;
+  int pt = (4095 - ptRaw) * 100 / 4095;
   snprintf(buf, n,
-    "{\"state\":\"%s\",\"taken\":%u,\"total\":%u,\"next\":%.1f,\"exp\":%.1f,\"bulb\":%s,\"elapsed\":%u,"
-    "\"useBle\":%s,\"ble\":\"%s\"}",
-    stateName(), (unsigned)shotsTaken, (unsigned)cfg.shots, nextS, expS,
-    cfg.bulb ? "true" : "false", (unsigned)elapsed,
-    cfg.useBle ? "true" : "false", pairRequested ? "Searching" : bleStatus.c_str());
+    "{\"state\":\"%s\",\"mode\":%u,\"taken\":%u,\"total\":%u,\"missed\":%u,\"next\":%.1f,\"exp\":%.1f,"
+    "\"bulb\":%s,\"elapsed\":%u,\"useBle\":%s,\"ble\":\"%s\",\"bat\":%d,\"mv\":%u,"
+    "\"lux\":%.4g,\"pt\":%d,\"wifi\":%s}",
+    stateName(), cfg.mode, (unsigned)shotsTaken, (unsigned)cfg.shots, (unsigned)missed, nextS, expS,
+    (cfg.bulb && cfg.mode != M_LIGHTNING) ? "true" : "false", (unsigned)elapsed,
+    cfg.useBle ? "true" : "false", pairRequested ? "Searching" : bleStatus.c_str(),
+    batPercent(batMv), (unsigned)batMv, (tslOk && luxValid) ? lux : -1.0f, pt,
+    cfg.wifiOn ? "true" : "false");
 }
 
-// Apply settings from any source. get(name, value) returns true if the field was sent.
 template <typename Getter>
 void applyConfig(Getter get) {
   String v;
+  bool wifiWas = cfg.wifiOn;
+  if (get("mode", v))      cfg.mode = (uint8_t)constrain(v.toInt(), 0L, 2L);
   if (get("intervalS", v)) cfg.intervalS = max(0.5f, v.toFloat());
   if (get("shots", v))     cfg.shots = (uint32_t)max(0L, v.toInt());
   if (get("delayS", v))    cfg.delayS = max(0.0f, v.toFloat());
@@ -438,13 +708,18 @@ void applyConfig(Getter get) {
   if (get("expRamp", v))   cfg.expRamp = v.toInt() != 0;
   if (get("holdShots", v)) cfg.holdShots = (uint32_t)max(0L, v.toInt());
   if (get("rampShots", v)) cfg.rampShots = (uint32_t)max(0L, v.toInt());
+  if (get("autoRamp", v))  cfg.autoRamp = v.toInt() != 0;
+  if (get("maxStepEv", v)) cfg.maxStepEv = constrain(v.toFloat(), 0.05f, 2.0f);
+  if (get("sens", v))      cfg.sens = (uint8_t)constrain(v.toInt(), 1L, 10L);
   if (get("useBle", v))    cfg.useBle = v.toInt() != 0;
   if (get("pressMs", v))   cfg.pressMs = (uint32_t)constrain(v.toInt(), 50L, 3000L);
+  if (get("wifiOn", v))    cfg.wifiOn = v.toInt() != 0;
+  if (cfg.wifiOn != wifiWas) wifiDirty = true;     // applied in loop(), after the reply is sent
   saveSettings();
 }
 
 void handleGetConfig() {
-  char buf[320];
+  char buf[480];
   configJson(buf, sizeof(buf));
   server.send(200, "application/json", buf);
 }
@@ -460,7 +735,7 @@ void handlePostConfig() {
 }
 
 void handleStatus() {
-  char buf[300];
+  char buf[480];
   statusJson(buf, sizeof(buf));
   server.send(200, "application/json", buf);
 }
@@ -513,8 +788,8 @@ void appSend(const char* prefix, const char* body) {
   }
 }
 
-void appSendConfig() { char b[320]; configJson(b, sizeof(b)); appSend("C", b); }
-void appSendStatus() { char b[300]; statusJson(b, sizeof(b)); appSend("S", b); }
+void appSendConfig() { char b[480]; configJson(b, sizeof(b)); appSend("C", b); }
+void appSendStatus() { char b[480]; statusJson(b, sizeof(b)); appSend("S", b); }
 
 void handleAppCommand(String cmd) {
   if (cmd == "GET") { appSendConfig(); return; }
@@ -563,20 +838,29 @@ void setupAppLink() {
 void setup() {
   pinMode(PIN_FOCUS, OUTPUT);
   pinMode(PIN_SHUTTER, OUTPUT);
-  releaseAll();
+  digitalWrite(PIN_FOCUS, LOW);
+  digitalWrite(PIN_SHUTTER, LOW);
+  gpio_hold_dis(GPIO_BTN);
+  pinMode(PIN_BTN, INPUT_PULLUP);
+  pinMode(PIN_GENIE, INPUT_PULLUP);
   Serial.begin(115200);
 
-  loadSettings();
+  // woken by the button: ignore that press until it is released
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) btnIgnore = true;
 
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);   // plenty for phone-at-tripod range, saves battery
+  loadSettings();
+  tslBegin();
+  xTaskCreate(sensorTask, "sensors", 3072, nullptr, 3, nullptr);
+  attachInterrupt(digitalPinToInterrupt(PIN_GENIE), genieIsr, FALLING);
 
   NimBLEDevice::init(BLE_NAME);
-  NimBLEDevice::setSecurityAuth(true, true, true);          // bond, like the BR-E1
+  NimBLEDevice::setSecurityAuth(true, true, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_YESNO);
   if (bleAddr.length() == 17) bleStatus = "Paired (not connected)";
   setupAppLink();
+
+  WiFi.mode(WIFI_OFF);
+  applyWifi();
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/config", HTTP_GET, handleGetConfig);
@@ -590,31 +874,49 @@ void setup() {
     server.send(200, "text/plain", "OK");
   });
   server.begin();
-
-  Serial.printf("Intervalometer ready: join '%s' and open http://%s\n",
-                AP_SSID, WiFi.softAPIP().toString().c_str());
+  lastActivity = millis();
+  Serial.printf("Smart Intervalometer ready. Light sensor: %s\n", tslOk ? "OK" : "not found");
 }
 
+uint8_t lowBatCount = 0;
+uint32_t lastBatCheck = 0;
+
 void loop() {
-  server.handleClient();
+  uint32_t now = millis();
+  if (cfg.wifiOn) server.handleClient();
+  if (wifiDirty) { wifiDirty = false; delay(200); applyWifi(); }
+  handleButton();
+  tslPoll();
   tick();
 
-  if (appCmdReady) { String c = appCmd; appCmdReady = false; handleAppCommand(c); }
-  if (appConnected && millis() - lastAppStatus > 500) { lastAppStatus = millis(); appSendStatus(); }
+  if (appCmdReady) { String c = appCmd; appCmdReady = false; handleAppCommand(c); lastActivity = now; }
+  if (appConnected && now - lastAppStatus > 500) { lastAppStatus = now; appSendStatus(); }
 
   if (pairRequested) {
-    if (appConnected) appSendStatus();      // let the app show "Searching"
+    if (appConnected) appSendStatus();
     blePair();
     pairRequested = false;
   }
 
-  // Bluetooth: (re)connect while a run is active, but never mid-exposure,
-  // and only when the next shot is at least 3 s away
+  // Bluetooth camera: (re)connect while a run is active, never mid-exposure,
+  // only when the next interval shot is at least 3 s away (trigger modes: any time armed)
   if (cfg.useBle && state != IDLE && state != EXPOSING && !bleConnected() &&
-      millis() - lastConnectTry > 10000 &&
-      (int32_t)(nextShotAt - millis()) > 3000) {
-    lastConnectTry = millis();
+      now - lastConnectTry > 10000 &&
+      (state == ARMED || (int32_t)(nextShotAt - now) > 3000)) {
+    lastConnectTry = now;
     bleConnect();
   }
+
+  // Power: sleep when the battery is empty, or after 30 min doing nothing
+  if (now - lastBatCheck > 5000) {
+    lastBatCheck = now;
+    uint32_t mv = batMv;
+    lowBatCount = (mv > 2500 && mv < 3350) ? lowBatCount + 1 : 0;   // < 2.5 V = no battery reading
+    if (lowBatCount >= 3) goToSleep();
+  }
+  bool busy = state != IDLE || appConnected || (cfg.wifiOn && WiFi.softAPgetStationNum() > 0);
+  if (busy) lastActivity = now;
+  else if (now - lastActivity > IDLE_SLEEP_MS) goToSleep();
+
   delay(2);
 }

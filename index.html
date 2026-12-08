@@ -35,7 +35,8 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 @media(min-width:800px){.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:40px}}
 #st{font-size:clamp(24px,4vw,44px);font-weight:600}
 .sub{color:#aaa;font-size:max(13px,.85em);margin-top:4px;line-height:1.5}
-.bulb,.ble{display:none}
+.bulb,.ble,.man,.aut,.lt,.iv,.nl{display:none}
+input[type=range]{padding:0}
 #msg{display:none;background:#3a2a10;color:#ffd38a;border-radius:10px;padding:10px 14px;margin-bottom:12px;font-size:.9em}
 #help{display:none}
 </style></head><body>
@@ -52,24 +53,29 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <div class="card" id="help">
   <div class="sub">This app talks to the intervalometer over Bluetooth, which needs Chrome on Android (or a desktop Chrome/Edge). On other phones, join the <b>Smart-Intervalometer</b> Wi-Fi and open <b>192.168.4.1</b>. Tap Demo to try the app without the device.</div>
 </div>
-<div class="card"><div id="st">Not connected</div><div class="sub" id="info">Turn on the intervalometer, then tap Connect.</div></div>
+<div class="card"><div id="st">Not connected</div><div class="sub" id="info">Turn on the intervalometer, then tap Connect.</div><div class="sub" id="sens"></div></div>
 <div class="card">
+<label>Mode<select id="runMode"><option value="0">Interval</option><option value="1">Lightning</option><option value="2">Genie sync</option></select></label>
 <label>Camera link<select id="link"><option value="0">Cable</option><option value="1">Bluetooth</option></select></label>
 <div class="ble"><div class="sub" id="bles"></div>
 <button class="test" id="pairBtn">Pair camera</button>
 <div class="sub">Camera: Wireless settings › Bluetooth › Remote › Pairing, then press Pair.</div></div>
 <div class="grid">
-<label>Interval (s)<input id="intervalS" type="number" step="0.1" min="0.5"></label>
+<label class="iv">Interval (s)<input id="intervalS" type="number" step="0.1" min="0.5"></label>
 <label>Shots (0 = ∞)<input id="shots" type="number" min="0"></label>
 <label>Start delay (s)<input id="delayS" type="number" step="0.1" min="0"></label>
-<label>Focus pre-press (ms)<input id="focusMs" type="number" min="0" step="50"></label>
+<label class="iv">Focus pre-press (ms)<input id="focusMs" type="number" min="0" step="50"></label>
 <label>Shutter press (ms)<input id="pressMs" type="number" min="50" max="3000" step="50"></label>
-<label>Bulb ramping<input id="bulb" type="checkbox"></label>
+<label class="lt"><span>Sensitivity <b id="sv"></b></span><input id="sensLvl" type="range" min="1" max="10"></label>
+<label class="nl">Bulb ramping<input id="bulb" type="checkbox"></label>
+<label class="bulb">Auto ramp (light sensor)<input id="autoRamp" type="checkbox"></label>
 <label class="bulb">Start exposure (s)<input id="expStartS" type="number" step="0.1" min="0.1"></label>
-<label class="bulb">End exposure (s)<input id="expEndS" type="number" step="0.1" min="0.1"></label>
-<label class="bulb">Hold start for (shots)<input id="holdShots" type="number" min="0"></label>
-<label class="bulb">Ramp over (shots, 0 = rest)<input id="rampShots" type="number" min="0"></label>
-<label class="bulb">Ramp by stops<input id="expRamp" type="checkbox"></label>
+<label class="bulb">Longest exposure (s)<input id="expEndS" type="number" step="0.1" min="0.1"></label>
+<label class="aut">Max change per shot (stops)<input id="maxStepEv" type="number" step="0.05" min="0.05" max="2"></label>
+<label class="man">Hold start for (shots)<input id="holdShots" type="number" min="0"></label>
+<label class="man">Ramp over (shots, 0 = rest)<input id="rampShots" type="number" min="0"></label>
+<label class="man">Ramp by stops<input id="expRamp" type="checkbox"></label>
+<label>Wi-Fi on<input id="wifiOn" type="checkbox"></label>
 </div>
 <div class="sub" id="est"></div>
 <button class="save" id="saveBtn">Save settings</button>
@@ -82,11 +88,12 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <script>
 {
 const $ = id => document.getElementById(id);
-const F = ['intervalS','shots','delayS','focusMs','pressMs','expStartS','expEndS','holdShots','rampShots'];
+const F = ['intervalS','shots','delayS','focusMs','pressMs','expStartS','expEndS','holdShots','rampShots','maxStepEv'];
+const B = ['bulb','expRamp','autoRamp','wifiOn'];
 const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const DEFAULTS = {intervalS:30,shots:200,delayS:3,focusMs:0,bulb:true,expStartS:0.5,expEndS:25,expRamp:true,holdShots:20,rampShots:160,useBle:false,pressMs:120};
+const DEFAULTS = {mode:0,intervalS:30,shots:200,delayS:3,focusMs:0,bulb:true,expStartS:0.5,expEndS:25,expRamp:true,holdShots:20,rampShots:160,autoRamp:false,maxStepEv:0.33,sens:5,useBle:false,pressMs:120,wifiOn:true};
 
 let mode = 'off';            // 'off' | 'ble' | 'demo'
 let dev = null, rxChar = null, rxBuf = '', writeChain = Promise.resolve();
@@ -97,35 +104,48 @@ const controls = () => [...document.querySelectorAll('select,input,#saveBtn,#sta
 function enable(on){ controls().forEach(e => e.disabled = !on); }
 function showMsg(t){ const m=$('msg'); m.textContent=t; m.style.display=t?'block':'none'; if(t) setTimeout(()=>{ if(m.textContent===t) showMsg(''); }, 4000); }
 function setPill(kind, txt){ const p=$('pill'); p.className='pill '+kind; $('pillTxt').textContent=txt; }
-function lk(){ document.querySelector('.ble').style.display = $('link').value=='1' ? 'block' : 'none'; }
-function tb(){ document.querySelectorAll('.bulb').forEach(e => e.style.display = $('bulb').checked ? 'flex' : 'none'); est(); }
+function show(c,on,d){ document.querySelectorAll('.'+c).forEach(e => e.style.display = on ? (d||'flex') : 'none'); }
+function vis(){
+  const m=+$('runMode').value, b=$('bulb').checked && m!==1;
+  show('ble', $('link').value=='1', 'block'); show('iv', m===0); show('lt', m===1); show('nl', m!==1);
+  show('bulb', b); show('aut', b && $('autoRamp').checked); show('man', b && !$('autoRamp').checked);
+  $('sv').textContent=$('sensLvl').value; est();
+}
 function est(){
-  const n=+$('shots').value, i=+$('intervalS').value; let s='';
-  if(n>0){ const t=n*i; s=`Run time ≈ ${Math.floor(t/3600)}h ${Math.round(t%3600/60)}m · ${(n/25).toFixed(1)} s of video @25fps`; }
-  if($('bulb').checked){
+  const n=+$('shots').value, i=+$('intervalS').value, m=+$('runMode').value; let s='';
+  if(m===1) s='Focus is held half-pressed while watching (cable). Use manual focus. Works best at dusk and at night.';
+  if(m===2) s='Set the Genie exposure time longer than your longest exposure.';
+  if(m===0 && n>0){ const t=n*i; s=`Run time ≈ ${Math.floor(t/3600)}h ${Math.round(t%3600/60)}m · ${(n/25).toFixed(1)} s of video @25fps`; }
+  if($('bulb').checked && m!==1){
     const a=Math.max(.1,+$('expStartS').value), b=Math.max(.1,+$('expEndS').value);
-    const r=+$('rampShots').value || Math.max(0,n-(+$('holdShots').value)); const st=Math.log2(b/a);
-    if(r>1) s+=`<br>Ramp: ${st.toFixed(1)} stops over ${r} shots (${(r*i/60).toFixed(0)} min)` + ($('expRamp').checked ? ` · ${(st/(r-1)*3).toFixed(2)} thirds of a stop per shot` : '');
-    if(Math.max(a,b)+1.5>i) s+='<br>⚠ Interval is too short for the longest exposure';
+    if($('autoRamp').checked) s+='<br>Auto ramp: the exposure follows the light sensor, from the start exposure up to the longest.';
+    else {
+      const r=+$('rampShots').value || Math.max(0,n-(+$('holdShots').value)); const st=Math.log2(b/a);
+      if(r>1) s+=`<br>Ramp: ${st.toFixed(1)} stops over ${r} shots` + ($('expRamp').checked ? ` · ${(st/(r-1)*3).toFixed(2)} thirds of a stop per shot` : '');
+    }
+    if(m===0 && Math.max(a,b)+1.5>i) s+='<br>⚠ Interval is too short for the longest exposure';
   }
   $('est').innerHTML=s;
 }
 function fillForm(c){
   F.forEach(f => $(f).value = c[f] ?? DEFAULTS[f]);
-  $('bulb').checked=!!c.bulb; $('expRamp').checked=!!c.expRamp; $('link').value=c.useBle?'1':'0';
-  lk(); tb();
+  B.forEach(f => $(f).checked = !!(c[f] ?? DEFAULTS[f]));
+  $('runMode').value=c.mode ?? 0; $('sensLvl').value=c.sens ?? 5; $('link').value=c.useBle?'1':'0';
+  vis();
 }
 function formQuery(){
   const p=F.map(f => `${f}=${$(f).value}`);
-  p.push(`bulb=${$('bulb').checked?1:0}`, `expRamp=${$('expRamp').checked?1:0}`, `useBle=${$('link').value}`);
+  B.forEach(f => p.push(`${f}=${$(f).checked?1:0}`));
+  p.push(`mode=${$('runMode').value}`, `sens=${$('sensLvl').value}`, `useBle=${$('link').value}`);
   return p.join('&');
 }
 function showStatus(s){
   last=s; $('st').textContent=s.state;
   let t=`Shots: ${s.taken}${s.total?' / '+s.total:''}`;
-  if(s.state!=='Idle'){ t+=` · Next in ${s.next.toFixed(1)} s`; if(s.bulb) t+=` · Exp ${s.exp.toFixed(1)} s`; t+=` · Elapsed ${Math.floor(s.elapsed/60)}m ${s.elapsed%60}s`; }
+  if(s.state!=='Idle'){ if(s.next>0) t+=` · Next in ${s.next.toFixed(1)} s`; if(s.bulb) t+=` · Exp ${s.exp.toFixed(1)} s`; if(s.missed) t+=` · Missed ${s.missed}`; t+=` · Elapsed ${Math.floor(s.elapsed/60)}m ${s.elapsed%60}s`; }
   if(s.useBle) t+=` · Camera Bluetooth: ${s.ble}`;
   $('info').textContent=t; $('bles').textContent='Camera Bluetooth: '+s.ble;
+  if(s.bat!==undefined) $('sens').textContent=`Battery ${s.bat}% (${(s.mv/1000).toFixed(2)} V) · Light sensor ${s.lux<0?'not found':(s.lux<100?s.lux.toPrecision(2):Math.round(s.lux))+' lux'} · Sky ${s.pt}%`;
 }
 
 /* ---------- Messages from the device (real or demo) ---------- */
@@ -182,26 +202,47 @@ function disconnect(){ if(dev && dev.gatt.connected) dev.gatt.disconnect(); else
 
 /* ---------- Demo: a simulated intervalometer, 10x faster ---------- */
 const demo = (() => {
-  const SPD=10; let c={...DEFAULTS}, S={state:'Idle',taken:0,nextAt:0,exp:0,t0:0,end:0,test:false}, ble='Not paired', timers=[];
+  const SPD=10; let c={...DEFAULTS}, S={state:'Idle',taken:0,missed:0,nextAt:0,exp:0,t0:0,end:0,test:false,armAt:0,last:0,ref:1,lastExp:1}, ble='Not paired', timers=[];
   const now=()=>performance.now()*SPD/1000;
-  function expFor(i){
-    if(!c.bulb) return c.pressMs/1000; const n=c.shots,h=c.holdShots; let r=c.rampShots; if(!r&&n>h) r=n-h;
+  // fake sunset: light falls about 1 stop every 2 simulated minutes, the sky flickers in lightning mode
+  const luxAt=t=>2000*Math.pow(2,-(t%3600)/120);
+  const armed=()=>c.mode===1?'Watching sky':'Waiting for Genie';
+  function schedExp(i){
+    const n=c.shots,h=c.holdShots; let r=c.rampShots; if(!r&&n>h) r=n-h;
     let t=i<h?0:(r<=1?1:(i-h)/(r-1)); if(!r) t=0; t=Math.min(1,t);
     const a=Math.max(.1,c.expStartS), b=Math.max(.1,c.expEndS);
     return c.expRamp ? a*Math.pow(b/a,t) : a+(b-a)*t;
   }
+  function maxExp(){ let m=Math.max(.1,c.expEndS); if(c.mode===0) m=Math.min(m,c.intervalS-1.5); if(c.mode===2) m=Math.min(m,8.5); return Math.max(.1,m); }
+  function expFor(i){
+    if(c.mode===1 || !c.bulb) return c.pressMs/1000;
+    if(c.autoRamp && S.state!=='Idle'){
+      const k=Math.pow(2,c.maxStepEv); let e=c.expStartS*S.ref/luxAt(now());
+      e=Math.min(Math.max(e,S.lastExp/k),S.lastExp*k); return Math.min(Math.max(e,.1),maxExp());
+    }
+    return schedExp(i);
+  }
+  function shoot(t){ S.exp=expFor(S.taken); if(c.autoRamp) S.lastExp=S.exp; S.end=t+S.exp; S.state='Exposing'; }
   function tick(){
     const t=now();
-    if((S.state==='Start delay'||S.state==='Waiting') && t>=S.nextAt){ S.exp=expFor(S.taken); S.end=t+S.exp; S.state='Exposing'; }
+    if(S.state==='Start delay' && t>=S.nextAt && c.mode!==0){ S.state=armed(); S.armAt=t; S.last=t; }
+    else if((S.state==='Start delay'||S.state==='Waiting') && t>=S.nextAt) shoot(t);
+    else if(S.state===armed() && t>=S.armAt){
+      if(c.mode===2 && t-S.last>=10){ S.last=t; shoot(t); }                          // Genie every 10 s
+      if(c.mode===1 && Math.random()<0.0015*c.sens){ shoot(t); }                     // a flash
+    }
     else if(S.state==='Exposing' && t>=S.end){
       if(S.test){ S.state='Idle'; S.test=false; return; }
       S.taken++; if(c.shots && S.taken>=c.shots){ S.state='Idle'; return; }
+      if(c.mode!==0){ S.state=armed(); S.armAt=t+0.3; return; }
       S.nextAt=Math.max(S.nextAt+c.intervalS, t+1); S.state='Waiting';
     }
   }
   function status(){
     const t=now(); const next=(S.state==='Start delay'||S.state==='Waiting')?Math.max(0,S.nextAt-t):0;
-    onLine('S '+JSON.stringify({state:S.state,taken:S.taken,total:c.shots,next,exp:S.state==='Exposing'?S.exp:expFor(S.taken),bulb:c.bulb,elapsed:S.state==='Idle'?0:Math.floor(t-S.t0),useBle:c.useBle,ble}));
+    onLine('S '+JSON.stringify({state:S.state,mode:c.mode,taken:S.taken,total:c.shots,missed:S.missed,next,
+      exp:S.state==='Exposing'?S.exp:expFor(S.taken),bulb:c.bulb&&c.mode!==1,elapsed:S.state==='Idle'?0:Math.floor(t-S.t0),
+      useBle:c.useBle,ble,bat:87,mv:4080,lux:+luxAt(t).toPrecision(3),pt:Math.round(20+Math.random()*3),wifi:c.wifiOn}));
   }
   return {
     start(){ timers=[setInterval(tick,50), setInterval(status,250)]; onLine('C '+JSON.stringify(c)); status(); },
@@ -213,7 +254,7 @@ const demo = (() => {
         x.slice(4).split('&').forEach(p => { const [k,v]=p.split('='); if(k in c) c[k] = typeof c[k]==='boolean' ? v==='1' : +v; });
         onLine('C '+JSON.stringify(c));
       }
-      else if(x==='START'){ S={state:'Start delay',taken:0,t0:now(),nextAt:now()+c.delayS,test:false}; }
+      else if(x==='START'){ const t=now(); S={state:'Start delay',taken:0,missed:0,t0:t,nextAt:t+c.delayS,test:false,ref:luxAt(t),lastExp:Math.max(.1,c.expStartS)}; }
       else if(x==='STOP'){ S.state='Idle'; }
       else if(x==='TEST'){ if(S.state==='Idle'){ const e=expFor(0); S={...S,state:'Exposing',test:true,exp:e,end:now()+e,t0:now()}; } }
       else if(x==='PAIR'){ ble='Searching'; setTimeout(()=>{ ble='Paired'; },2500); }
@@ -232,8 +273,7 @@ $('testBtn').addEventListener('click', () => save().then(() => send('TEST')));
 $('pairBtn').addEventListener('click', () => save().then(() => send('PAIR')));
 $('connBtn').addEventListener('click', () => mode==='ble' ? disconnect() : connect());
 $('demoBtn').addEventListener('click', () => mode==='demo' ? stopDemo() : startDemo());
-$('link').addEventListener('change', lk);
-$('bulb').addEventListener('change', tb);
+['link','runMode','bulb','autoRamp','sensLvl'].forEach(id => $(id).addEventListener('input', vis));
 $('expRamp').addEventListener('change', est);
 F.forEach(f => $(f).addEventListener('input', est));
 
