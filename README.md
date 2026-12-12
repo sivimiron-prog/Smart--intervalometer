@@ -11,7 +11,7 @@ Open it in Chrome on Android, tap **Connect**, and pick *Smart-Intervalometer*. 
 - Button: press = start/stop, hold 2 s = off (deep sleep), press again = on, 3 quick presses = Wi-Fi back on
 - Battery level, auto power-off after 30 min idle, Wi-Fi can be turned off to save battery
 - The phone app talks to the XIAO over Bluetooth (Nordic UART service)
-- Backup for any phone: join the `Smart-Intervalometer` Wi-Fi (password `timelapse`) and open `192.168.4.1`
+- Backup for any phone: join the `Smart-Intervalometer` Wi-Fi and open `192.168.4.1`. Each device makes its own random Wi-Fi password the first time it starts; see it or change it in the app's settings
 
 ## Firmware
 

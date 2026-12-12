@@ -13,7 +13,8 @@
                   the second jack and every Genie pulse fires one (ramped) photo
   Camera link : Cable (EOS 6D, via LTV-827S) or Bluetooth (EOS M50, acts like a BR-E1)
   Control     : phone app over Bluetooth  https://sivimiron-prog.github.io/Smart--intervalometer/
-                or Wi-Fi "Smart-Intervalometer" (password timelapse) -> http://192.168.4.1
+                or Wi-Fi "Smart-Intervalometer" -> http://192.168.4.1
+                (each device has its own Wi-Fi password: see it or change it in the app)
   Button      : short press  = start / stop
                 hold 2 s     = power off (deep sleep). Press again to wake up.
                 3 quick presses = turn Wi-Fi back on
@@ -60,7 +61,6 @@ const gpio_num_t GPIO_PT = GPIO_NUM_4, GPIO_BTN = GPIO_NUM_5;
 
 // ---------- Config ----------
 const char* AP_SSID = "Smart-Intervalometer";
-const char* AP_PASS = "timelapse";
 const uint32_t MIN_GAP_MS = 1000;          // idle time between end of exposure and next shot
 const uint32_t IDLE_SLEEP_MS = 30UL * 60 * 1000;
 const uint32_t LONG_PRESS_MS = 2000;
@@ -85,7 +85,8 @@ struct Settings {
   bool useBle = false;
   uint32_t pressMs = 120;
   bool wifiOn = true;
-  bool ledOn = true;         // status LED (turn off for night shots if it shows)
+  bool ledOn = true;
+  String wifiPass;           // own password per device, kept only on the device         // status LED (turn off for night shots if it shows)
 } cfg;
 
 Preferences prefs;
@@ -386,6 +387,13 @@ void loadSettings() {
   cfg.pressMs   = prefs.getUInt("press", cfg.pressMs);
   cfg.wifiOn    = prefs.getBool("wifi", cfg.wifiOn);
   cfg.ledOn     = prefs.getBool("led", cfg.ledOn);
+  cfg.wifiPass  = prefs.getString("wpass", "");
+  if (cfg.wifiPass.length() < 8) {                  // first start: make a random 10-character password
+    const char* A = "abcdefghjkmnpqrstuvwxyz23456789";
+    cfg.wifiPass = "";
+    for (int i = 0; i < 10; i++) cfg.wifiPass += A[esp_random() % 31];
+    prefs.end(); prefs.begin("ivm", false); prefs.putString("wpass", cfg.wifiPass);
+  }
   bleAddr       = prefs.getString("bleaddr", "");
   bleAddrType   = prefs.getUChar("bletype", 0);
   prefs.end();
@@ -412,6 +420,7 @@ void saveSettings() {
   prefs.putUInt("press", cfg.pressMs);
   prefs.putBool("wifi", cfg.wifiOn);
   prefs.putBool("led", cfg.ledOn);
+  prefs.putString("wpass", cfg.wifiPass);
   prefs.end();
 }
 
@@ -606,10 +615,13 @@ void ledTick() {
   }
 }
 
+bool wifiRestart = false;                          // password changed: restart the access point
 void applyWifi() {
+  if (wifiRestart && WiFi.getMode() != WIFI_OFF) { WiFi.softAPdisconnect(true); WiFi.mode(WIFI_OFF); }
+  wifiRestart = false;
   if (cfg.wifiOn && WiFi.getMode() == WIFI_OFF) {
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID, AP_PASS);
+    WiFi.softAP(AP_SSID, cfg.wifiPass.c_str());
     WiFi.setTxPower(WIFI_POWER_8_5dBm);
   } else if (!cfg.wifiOn && WiFi.getMode() != WIFI_OFF) {
     WiFi.softAPdisconnect(true);
@@ -660,6 +672,7 @@ button{width:100%;padding:clamp(14px,1.6vw,20px);font-size:inherit;border:0;bord
 <label class=man>Ramp by stops<input id=expRamp type=checkbox onchange=est_()></label>
 <label>Wi-Fi on<input id=wifiOn type=checkbox></label>
 <label>Status LED<input id=ledOn type=checkbox></label>
+<label>Wi-Fi password<input id=wifiPass type=text minlength=8 maxlength=32 autocomplete=off></label>
 </div>
 <div class=sub id=est></div>
 <button class=save onclick=save()>Save settings</button>
@@ -693,9 +706,9 @@ function est_(){const n=+shots.value,i=+intervalS.value,m=+mode.value;let s='';
 F.forEach(f=>document.getElementById(f).addEventListener('input',est_));
 async function load(){const c=await (await fetch('/config')).json();
  F.forEach(f=>document.getElementById(f).value=c[f]);B.forEach(f=>document.getElementById(f).checked=c[f]);
- mode.value=c.mode;link.value=c.useBle?'1':'0';sv.textContent=c.sens;vis()}
+ wifiPass.value=c.wifiPass||'';mode.value=c.mode;link.value=c.useBle?'1':'0';sv.textContent=c.sens;vis()}
 function save(){const p=new URLSearchParams();F.forEach(f=>p.append(f,document.getElementById(f).value));
- B.forEach(f=>p.append(f,document.getElementById(f).checked?1:0));p.append('useBle',link.value);p.append('mode',mode.value);
+ B.forEach(f=>p.append(f,document.getElementById(f).checked?1:0));p.append('useBle',link.value);if(/^[A-Za-z0-9]{8,32}$/.test(wifiPass.value))p.append('wifiPass',wifiPass.value);p.append('mode',mode.value);
  return fetch('/config',{method:'POST',body:p})}
 async function poll(){try{const s=await (await fetch('/status')).json();
  st.textContent=s.state;let t=`Shots: ${s.taken}${s.total?' / '+s.total:''}`;
@@ -715,13 +728,13 @@ void configJson(char* buf, size_t n) {
     "{\"mode\":%u,\"intervalS\":%.2f,\"shots\":%u,\"delayS\":%.2f,\"focusMs\":%u,"
     "\"bulb\":%s,\"expStartS\":%.2f,\"expEndS\":%.2f,"
     "\"expRamp\":%s,\"holdShots\":%u,\"rampShots\":%u,\"autoRamp\":%s,\"maxStepEv\":%.2f,"
-    "\"sens\":%u,\"useBle\":%s,\"pressMs\":%u,\"wifiOn\":%s,\"ledOn\":%s}",
+    "\"sens\":%u,\"useBle\":%s,\"pressMs\":%u,\"wifiOn\":%s,\"ledOn\":%s,\"wifiPass\":\"%s\"}",
     cfg.mode, cfg.intervalS, (unsigned)cfg.shots, cfg.delayS, (unsigned)cfg.focusMs,
     cfg.bulb ? "true" : "false", cfg.expStartS, cfg.expEndS,
     cfg.expRamp ? "true" : "false", (unsigned)cfg.holdShots, (unsigned)cfg.rampShots,
     cfg.autoRamp ? "true" : "false", cfg.maxStepEv, cfg.sens,
     cfg.useBle ? "true" : "false", (unsigned)cfg.pressMs, cfg.wifiOn ? "true" : "false",
-    cfg.ledOn ? "true" : "false");
+    cfg.ledOn ? "true" : "false", cfg.wifiPass.c_str());
 }
 
 void statusJson(char* buf, size_t n) {
@@ -765,12 +778,17 @@ void applyConfig(Getter get) {
   if (get("pressMs", v))   cfg.pressMs = (uint32_t)constrain(v.toInt(), 50L, 3000L);
   if (get("wifiOn", v))    cfg.wifiOn = v.toInt() != 0;
   if (get("ledOn", v))     cfg.ledOn = v.toInt() != 0;
+  if (get("wifiPass", v)) {                         // 8-32 letters/digits, else ignored
+    bool ok = v.length() >= 8 && v.length() <= 32;
+    for (size_t i = 0; ok && i < v.length(); i++) ok = isalnum((unsigned char)v[i]);
+    if (ok && v != cfg.wifiPass) { cfg.wifiPass = v; wifiRestart = true; wifiDirty = true; }
+  }
   if (cfg.wifiOn != wifiWas) wifiDirty = true;     // applied in loop(), after the reply is sent
   saveSettings();
 }
 
 void handleGetConfig() {
-  char buf[480];
+  char buf[640];
   configJson(buf, sizeof(buf));
   server.send(200, "application/json", buf);
 }
@@ -786,7 +804,7 @@ void handlePostConfig() {
 }
 
 void handleStatus() {
-  char buf[480];
+  char buf[640];
   statusJson(buf, sizeof(buf));
   server.send(200, "application/json", buf);
 }
@@ -839,8 +857,8 @@ void appSend(const char* prefix, const char* body) {
   }
 }
 
-void appSendConfig() { char b[480]; configJson(b, sizeof(b)); appSend("C", b); }
-void appSendStatus() { char b[480]; statusJson(b, sizeof(b)); appSend("S", b); }
+void appSendConfig() { char b[640]; configJson(b, sizeof(b)); appSend("C", b); }
+void appSendStatus() { char b[640]; statusJson(b, sizeof(b)); appSend("S", b); }
 
 void handleAppCommand(String cmd) {
   if (cmd == "GET") { appSendConfig(); return; }

@@ -78,6 +78,8 @@ input[type=range]{padding:0}
 <label class="man">Ramp by stops<input id="expRamp" type="checkbox"></label>
 <label>Wi-Fi on<input id="wifiOn" type="checkbox"></label>
 <label>Status LED<input id="ledOn" type="checkbox"></label>
+<label>Wi-Fi password<input id="wifiPass" type="text" minlength="8" maxlength="32" autocomplete="off" spellcheck="false"></label>
+<div class="sub" id="wpHint" style="margin:-4px 0 6px">8–32 letters or numbers. Saved only on the intervalometer.</div>
 </div>
 <div class="sub" id="est"></div>
 <button class="save" id="saveBtn">Save settings</button>
@@ -95,7 +97,7 @@ const B = ['bulb','expRamp','autoRamp','wifiOn','ledOn'];
 const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const DEFAULTS = {mode:0,intervalS:30,shots:200,delayS:3,focusMs:0,bulb:true,expStartS:0.5,expEndS:25,expRamp:true,holdShots:20,rampShots:160,autoRamp:false,maxStepEv:0.33,sens:5,useBle:false,pressMs:120,wifiOn:true,ledOn:true};
+const DEFAULTS = {mode:0,intervalS:30,shots:200,delayS:3,focusMs:0,bulb:true,expStartS:0.5,expEndS:25,expRamp:true,holdShots:20,rampShots:160,autoRamp:false,maxStepEv:0.33,sens:5,useBle:false,pressMs:120,wifiOn:true,ledOn:true,wifiPass:'demo4k7wx2'};
 
 let mode = 'off';            // 'off' | 'ble' | 'demo'
 let dev = null, rxChar = null, rxBuf = '', writeChain = Promise.resolve();
@@ -136,13 +138,14 @@ function est(){
 function fillForm(c){
   F.forEach(f => $(f).value = c[f] ?? DEFAULTS[f]);
   B.forEach(f => $(f).checked = !!(c[f] ?? DEFAULTS[f]));
-  $('runMode').value=c.mode ?? 0; $('sensLvl').value=c.sens ?? 5; $('link').value=c.useBle?'1':'0';
+  $('wifiPass').value=c.wifiPass ?? ''; $('runMode').value=c.mode ?? 0; $('sensLvl').value=c.sens ?? 5; $('link').value=c.useBle?'1':'0';
   vis();
 }
 function formQuery(){
   const p=F.map(f => `${f}=${$(f).value}`);
   B.forEach(f => p.push(`${f}=${$(f).checked?1:0}`));
   p.push(`mode=${$('runMode').value}`, `sens=${$('sensLvl').value}`, `useBle=${$('link').value}`);
+  if(/^[A-Za-z0-9]{8,32}$/.test($('wifiPass').value)) p.push(`wifiPass=${$('wifiPass').value}`);
   return p.join('&');
 }
 function showStatus(s){
@@ -257,7 +260,7 @@ const demo = (() => {
       if(x==='GET') onLine('C '+JSON.stringify(c));
       else if(x.startsWith('SET ')){
         if(S.state!=='Idle'){ onLine('E Stop the run first'); return; }
-        x.slice(4).split('&').forEach(p => { const [k,v]=p.split('='); if(k in c) c[k] = typeof c[k]==='boolean' ? v==='1' : +v; });
+        x.slice(4).split('&').forEach(p => { const [k,v]=p.split('='); if(k in c) c[k] = typeof c[k]==='boolean' ? v==='1' : typeof c[k]==='string' ? v : +v; });
         onLine('C '+JSON.stringify(c));
       }
       else if(x==='START' && c.mode===3){ if(S.state==='Idle'){ const e=c.bulb?Math.max(.1,c.expStartS):c.pressMs/1000; S={...S,state:'Exposing',test:true,exp:e,end:now()+e,t0:now()}; } }
