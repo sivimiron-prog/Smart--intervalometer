@@ -18,14 +18,19 @@
   The XIAO also goes to sleep by itself after 30 min doing nothing, and when the
   battery is empty.
 
-  PINS (board v4b)
+  PINS (board v5, same as v4b)
     D1  battery voltage (100k/100k divider)     D7  Genie input (2nd jack tip, 1k)
     D2  phototransistor TIL99 (lightning)        D9  SCL  TSL2591
     D3  button (to GND)                          D10 SDA  TSL2591
     D4  FOCUS   -> 330R -> LTV-827S LED 1
     D5  SHUTTER -> 330R -> LTV-827S LED 2
-    (D0 = boot pin and D6 = serial TX are not used: D6 pulses at every power-up
-     and would fire the camera)
+    D6  status LED (wired by hand): D6 -> 1k -> LED -> GND
+        (D6 is serial TX and flickers at power-up: harmless for an LED, which is why
+         it is not used for the camera)
+    (D0 = boot pin, not used)
+  Status LED: 1 blink every 3 s = on and idle, 2 blinks = watching (lightning / Genie),
+              fast blink = start delay, short flash = photo taken, 3 blinks = battery low,
+              3 quick flashes = going to sleep. Can be turned off in the app.
 
   Board: "XIAO_ESP32C3" (esp32 core 3.x) - Partition scheme: "Huge APP (3MB No OTA/1MB SPIFFS)"
   Library: NimBLE-Arduino 2.x
@@ -46,6 +51,7 @@ const int PIN_BTN     = D3;   // GPIO5 (deep-sleep wake pin)
 const int PIN_FOCUS   = D4;   // GPIO6
 const int PIN_SHUTTER = D5;   // GPIO7
 const int PIN_GENIE   = D7;   // GPIO20
+const int PIN_LED     = D6;   // GPIO21 status LED
 const int PIN_SDA     = D10;  // GPIO10
 const int PIN_SCL     = D9;   // GPIO9
 const gpio_num_t GPIO_PT = GPIO_NUM_4, GPIO_BTN = GPIO_NUM_5;
@@ -77,6 +83,7 @@ struct Settings {
   bool useBle = false;
   uint32_t pressMs = 120;
   bool wifiOn = true;
+  bool ledOn = true;         // status LED (turn off for night shots if it shows)
 } cfg;
 
 Preferences prefs;
@@ -376,6 +383,7 @@ void loadSettings() {
   cfg.useBle    = prefs.getBool("ble", cfg.useBle);
   cfg.pressMs   = prefs.getUInt("press", cfg.pressMs);
   cfg.wifiOn    = prefs.getBool("wifi", cfg.wifiOn);
+  cfg.ledOn     = prefs.getBool("led", cfg.ledOn);
   bleAddr       = prefs.getString("bleaddr", "");
   bleAddrType   = prefs.getUChar("bletype", 0);
   prefs.end();
@@ -401,6 +409,7 @@ void saveSettings() {
   prefs.putBool("ble", cfg.useBle);
   prefs.putUInt("press", cfg.pressMs);
   prefs.putBool("wifi", cfg.wifiOn);
+  prefs.putBool("led", cfg.ledOn);
   prefs.end();
 }
 
@@ -448,7 +457,9 @@ void doTestShot() {
   else { pressBoth(); phaseStart = millis(); state = EXPOSING; }
 }
 
+void ledFlash(uint32_t ms);
 void beginExposure() {
+  ledFlash(40);
   currentExpMs = exposureMs(shotsTaken);
   if (autoActive) lastExpS = currentExpMs / 1000.0f;
   pressBoth();
@@ -506,6 +517,7 @@ void tick() {
           lightHit = false;
           currentExpMs = cfg.pressMs;
           phaseStart = lightHitAt;
+          ledFlash(40);
           if (cfg.useBle) pressBoth();
           else shutterOn = true;            // the sensor task already closed the shutter line
           state = EXPOSING;
@@ -532,7 +544,9 @@ void goToSleep() {
   appSend("E", "Going to sleep");
   delay(100);
   while (digitalRead(PIN_BTN) == LOW) delay(10);   // wait until the button is released
+  if (cfg.ledOn) for (int i = 0; i < 3; i++) { digitalWrite(PIN_LED, HIGH); delay(60); digitalWrite(PIN_LED, LOW); delay(120); }
   delay(50);
+  digitalWrite(PIN_LED, LOW);
   tslPowerDown();
   WiFi.mode(WIFI_OFF);
   gpio_pulldown_dis(GPIO_BTN);
@@ -559,6 +573,31 @@ void handleButton() {
     if (clicks == 1) { if (state == IDLE) startRun(); else stopRun(); }
     else if (clicks >= 3 && !cfg.wifiOn) { cfg.wifiOn = true; saveSettings(); wifiDirty = true; }
     clicks = 0;
+  }
+}
+
+// ---------- Status LED ----------
+uint32_t ledOffAt = 0, beatNext = 0, cycleNext = 0;
+uint8_t beatsLeft = 0;
+void ledFlash(uint32_t ms) {
+  if (!cfg.ledOn) return;
+  digitalWrite(PIN_LED, HIGH);
+  ledOffAt = millis() + ms; if (!ledOffAt) ledOffAt = 1;
+}
+void ledTick() {
+  uint32_t now = millis();
+  if (ledOffAt && (int32_t)(now - ledOffAt) >= 0) { digitalWrite(PIN_LED, LOW); ledOffAt = 0; }
+  if (!cfg.ledOn) { if (!ledOffAt) digitalWrite(PIN_LED, LOW); beatsLeft = 0; return; }
+  if ((int32_t)(now - cycleNext) >= 0) {
+    uint8_t n = 0; uint32_t period = 3000;
+    if (state == IDLE) n = 1;
+    else if (state == ARMED) n = 2;
+    else if (state == START_DELAY) { n = 1; period = 500; }
+    if (state != EXPOSING && batMv > 2500 && batMv < 3500) n = 3;   // battery low
+    beatsLeft = n; beatNext = now; cycleNext = now + period;
+  }
+  if (beatsLeft && !ledOffAt && (int32_t)(now - beatNext) >= 0) {
+    ledFlash(30); beatsLeft--; beatNext = now + 250;
   }
 }
 
@@ -615,6 +654,7 @@ button{width:100%;padding:clamp(14px,1.6vw,20px);font-size:inherit;border:0;bord
 <label class=man>Ramp over (shots, 0 = rest)<input id=rampShots type=number min=0></label>
 <label class=man>Ramp by stops<input id=expRamp type=checkbox onchange=est_()></label>
 <label>Wi-Fi on<input id=wifiOn type=checkbox></label>
+<label>Status LED<input id=ledOn type=checkbox></label>
 </div>
 <div class=sub id=est></div>
 <button class=save onclick=save()>Save settings</button>
@@ -626,7 +666,7 @@ button{width:100%;padding:clamp(14px,1.6vw,20px);font-size:inherit;border:0;bord
 </div>
 <script>
 const F=['intervalS','shots','delayS','focusMs','pressMs','expStartS','expEndS','holdShots','rampShots','maxStepEv','sens'];
-const B=['bulb','expRamp','autoRamp','wifiOn'];
+const B=['bulb','expRamp','autoRamp','wifiOn','ledOn'];
 function show(c,on,d){document.querySelectorAll('.'+c).forEach(e=>e.style.display=on?(d||'flex'):'none')}
 function vis(){const m=+mode.value,b=bulb.checked&&m!=1;
  show('ble',link.value=='1','block');show('iv',m==0);show('lt',m==1);show('nl',m!=1);
@@ -666,12 +706,13 @@ void configJson(char* buf, size_t n) {
     "{\"mode\":%u,\"intervalS\":%.2f,\"shots\":%u,\"delayS\":%.2f,\"focusMs\":%u,"
     "\"bulb\":%s,\"expStartS\":%.2f,\"expEndS\":%.2f,"
     "\"expRamp\":%s,\"holdShots\":%u,\"rampShots\":%u,\"autoRamp\":%s,\"maxStepEv\":%.2f,"
-    "\"sens\":%u,\"useBle\":%s,\"pressMs\":%u,\"wifiOn\":%s}",
+    "\"sens\":%u,\"useBle\":%s,\"pressMs\":%u,\"wifiOn\":%s,\"ledOn\":%s}",
     cfg.mode, cfg.intervalS, (unsigned)cfg.shots, cfg.delayS, (unsigned)cfg.focusMs,
     cfg.bulb ? "true" : "false", cfg.expStartS, cfg.expEndS,
     cfg.expRamp ? "true" : "false", (unsigned)cfg.holdShots, (unsigned)cfg.rampShots,
     cfg.autoRamp ? "true" : "false", cfg.maxStepEv, cfg.sens,
-    cfg.useBle ? "true" : "false", (unsigned)cfg.pressMs, cfg.wifiOn ? "true" : "false");
+    cfg.useBle ? "true" : "false", (unsigned)cfg.pressMs, cfg.wifiOn ? "true" : "false",
+    cfg.ledOn ? "true" : "false");
 }
 
 void statusJson(char* buf, size_t n) {
@@ -714,6 +755,7 @@ void applyConfig(Getter get) {
   if (get("useBle", v))    cfg.useBle = v.toInt() != 0;
   if (get("pressMs", v))   cfg.pressMs = (uint32_t)constrain(v.toInt(), 50L, 3000L);
   if (get("wifiOn", v))    cfg.wifiOn = v.toInt() != 0;
+  if (get("ledOn", v))     cfg.ledOn = v.toInt() != 0;
   if (cfg.wifiOn != wifiWas) wifiDirty = true;     // applied in loop(), after the reply is sent
   saveSettings();
 }
@@ -838,6 +880,8 @@ void setupAppLink() {
 void setup() {
   pinMode(PIN_FOCUS, OUTPUT);
   pinMode(PIN_SHUTTER, OUTPUT);
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, LOW);
   digitalWrite(PIN_FOCUS, LOW);
   digitalWrite(PIN_SHUTTER, LOW);
   gpio_hold_dis(GPIO_BTN);
@@ -849,6 +893,7 @@ void setup() {
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) btnIgnore = true;
 
   loadSettings();
+  ledFlash(300);                                   // hello: one long flash at power-on
   tslBegin();
   xTaskCreate(sensorTask, "sensors", 3072, nullptr, 3, nullptr);
   attachInterrupt(digitalPinToInterrupt(PIN_GENIE), genieIsr, FALLING);
@@ -886,6 +931,7 @@ void loop() {
   if (cfg.wifiOn) server.handleClient();
   if (wifiDirty) { wifiDirty = false; delay(200); applyWifi(); }
   handleButton();
+  ledTick();
   tslPoll();
   tick();
 

@@ -77,6 +77,7 @@ input[type=range]{padding:0}
 <label class="man">Ramp over (shots, 0 = rest)<input id="rampShots" type="number" min="0"></label>
 <label class="man">Ramp by stops<input id="expRamp" type="checkbox"></label>
 <label>Wi-Fi on<input id="wifiOn" type="checkbox"></label>
+<label>Status LED<input id="ledOn" type="checkbox"></label>
 </div>
 <div class="sub" id="est"></div>
 <button class="save" id="saveBtn">Save settings</button>
@@ -90,11 +91,11 @@ input[type=range]{padding:0}
 {
 const $ = id => document.getElementById(id);
 const F = ['intervalS','shots','delayS','focusMs','pressMs','expStartS','expEndS','holdShots','rampShots','maxStepEv'];
-const B = ['bulb','expRamp','autoRamp','wifiOn'];
+const B = ['bulb','expRamp','autoRamp','wifiOn','ledOn'];
 const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const DEFAULTS = {mode:0,intervalS:30,shots:200,delayS:3,focusMs:0,bulb:true,expStartS:0.5,expEndS:25,expRamp:true,holdShots:20,rampShots:160,autoRamp:false,maxStepEv:0.33,sens:5,useBle:false,pressMs:120,wifiOn:true};
+const DEFAULTS = {mode:0,intervalS:30,shots:200,delayS:3,focusMs:0,bulb:true,expStartS:0.5,expEndS:25,expRamp:true,holdShots:20,rampShots:160,autoRamp:false,maxStepEv:0.33,sens:5,useBle:false,pressMs:120,wifiOn:true,ledOn:true};
 
 let mode = 'off';            // 'off' | 'ble' | 'demo'
 let dev = null, rxChar = null, rxBuf = '', writeChain = Promise.resolve();
