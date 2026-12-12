@@ -56,7 +56,7 @@ input[type=range]{padding:0}
 </div>
 <div class="card"><div id="st">Not connected</div><div class="sub" id="info">Turn on the intervalometer, then tap Connect.</div><div class="sub" id="sens"></div></div>
 <div class="card">
-<label>Mode<select id="runMode"><option value="0">Interval</option><option value="1">Lightning</option><option value="2">Genie sync</option></select></label>
+<label>Mode<select id="runMode"><option value="0">Interval</option><option value="1">Lightning</option><option value="2">Genie sync</option><option value="3">Remote</option></select></label>
 <label>Camera link<select id="link"><option value="0">Cable</option><option value="1">Bluetooth</option></select></label>
 <div class="ble"><div class="sub" id="bles"></div>
 <button class="test" id="pairBtn">Pair camera</button>
@@ -111,12 +111,16 @@ function vis(){
   const m=+$('runMode').value, b=$('bulb').checked && m!==1;
   show('ble', $('link').value=='1', 'block'); show('iv', m===0); show('lt', m===1); show('nl', m!==1);
   show('bulb', b); show('aut', b && $('autoRamp').checked); show('man', b && !$('autoRamp').checked);
+  const lbl=(id,on)=>{ $(id).closest('label').style.display = on ? 'flex' : 'none'; };
+  ['shots','delayS'].forEach(id => lbl(id, m!==3));
+  if(m===3){ ['autoRamp','expEndS','maxStepEv','holdShots','rampShots','expRamp'].forEach(id => lbl(id,false)); lbl('focusMs',true); }
   $('sv').textContent=$('sensLvl').value; est();
 }
 function est(){
   const n=+$('shots').value, i=+$('intervalS').value, m=+$('runMode').value; let s='';
   if(m===1) s='Focus is held half-pressed while watching (cable). Use manual focus. Works best at dusk and at night.';
   if(m===2) s='Set the Genie exposure time longer than your longest exposure.';
+  if(m===3){ $('est').innerHTML='Press the button on the intervalometer once = 1 photo' + ($('bulb').checked ? ` of ${(+$('expStartS').value).toFixed(1)} s (bulb). Press again to stop it early.` : '.') + '<br>Start here does the same.'; return; }
   if(m===0 && n>0){ const t=n*i; s=`Run time ≈ ${Math.floor(t/3600)}h ${Math.round(t%3600/60)}m · ${(n/25).toFixed(1)} s of video @25fps`; }
   if($('bulb').checked && m!==1){
     const a=Math.max(.1,+$('expStartS').value), b=Math.max(.1,+$('expEndS').value);
@@ -256,6 +260,7 @@ const demo = (() => {
         x.slice(4).split('&').forEach(p => { const [k,v]=p.split('='); if(k in c) c[k] = typeof c[k]==='boolean' ? v==='1' : +v; });
         onLine('C '+JSON.stringify(c));
       }
+      else if(x==='START' && c.mode===3){ if(S.state==='Idle'){ const e=c.bulb?Math.max(.1,c.expStartS):c.pressMs/1000; S={...S,state:'Exposing',test:true,exp:e,end:now()+e,t0:now()}; } }
       else if(x==='START'){ const t=now(); S={state:'Start delay',taken:0,missed:0,t0:t,nextAt:t+c.delayS,test:false,ref:luxAt(t),lastExp:Math.max(.1,c.expStartS)}; }
       else if(x==='STOP'){ S.state='Idle'; }
       else if(x==='TEST'){ if(S.state==='Idle'){ const e=expFor(0); S={...S,state:'Exposing',test:true,exp:e,end:now()+e,t0:now()}; } }

@@ -1,12 +1,14 @@
 /*
   XIAO ESP32-C3 Smart Intervalometer  -  firmware for board v4b
   --------------------------------------------------------------
-  Three modes:
+  Four modes:
     * Interval  : classic timelapse, optional bulb ramping
                   - Manual ramp : start -> end exposure over N shots
                   - Auto ramp   : the TSL2591 light sensor measures the sky and the
                                   exposure follows the light ("holy grail")
     * Lightning : the phototransistor watches the sky and fires the camera on a flash
+    * Remote    : the button works like a simple cable remote: 1 press = 1 photo
+                  (with Bulb on, the photo lasts the Start exposure time)
     * Genie     : a Syrp Genie Mini II is the master; its shutter output goes into
                   the second jack and every Genie pulse fires one (ramped) photo
   Camera link : Cable (EOS 6D, via LTV-827S) or Bluetooth (EOS M50, acts like a BR-E1)
@@ -63,7 +65,7 @@ const uint32_t MIN_GAP_MS = 1000;          // idle time between end of exposure 
 const uint32_t IDLE_SLEEP_MS = 30UL * 60 * 1000;
 const uint32_t LONG_PRESS_MS = 2000;
 
-enum Mode { M_INTERVAL = 0, M_LIGHTNING = 1, M_GENIE = 2 };
+enum Mode { M_INTERVAL = 0, M_LIGHTNING = 1, M_GENIE = 2, M_REMOTE = 3 };
 
 struct Settings {
   uint8_t mode = M_INTERVAL;
@@ -387,7 +389,7 @@ void loadSettings() {
   bleAddr       = prefs.getString("bleaddr", "");
   bleAddrType   = prefs.getUChar("bletype", 0);
   prefs.end();
-  if (cfg.mode > M_GENIE) cfg.mode = M_INTERVAL;
+  if (cfg.mode > M_REMOTE) cfg.mode = M_INTERVAL;
 }
 
 void saveSettings() {
@@ -427,7 +429,10 @@ void armTrigger(uint32_t delayMs) {
   }
 }
 
+void doTestShot();
+void ledFlash(uint32_t ms);
 void startRun() {
+  if (cfg.mode == M_REMOTE) { doTestShot(); return; }   // remote: one photo per press
   releaseAll();
   shotsTaken = 0; missed = 0;
   testShot = false;
@@ -450,6 +455,7 @@ void stopRun() {
 
 void doTestShot() {
   if (state != IDLE) return;
+  ledFlash(40);
   testShot = true;
   currentExpMs = exposureMs(0);
   nextShotAt = millis() + cfg.focusMs;
@@ -457,7 +463,6 @@ void doTestShot() {
   else { pressBoth(); phaseStart = millis(); state = EXPOSING; }
 }
 
-void ledFlash(uint32_t ms);
 void beginExposure() {
   ledFlash(40);
   currentExpMs = exposureMs(shotsTaken);
@@ -633,7 +638,7 @@ button{width:100%;padding:clamp(14px,1.6vw,20px);font-size:inherit;border:0;bord
 <h1 style="display:flex;align-items:center;gap:.4em"><svg viewBox="0 0 100 100" style="width:1.3em;height:1.3em"><path fill="currentColor" fill-rule="evenodd" d="M88.0,54.1 87.2,48.1 85.5,42.3 82.6,36.5 79.2,31.7 84.3,26.7 79.3,21.7 74.3,26.8 69.5,23.4 64.5,20.9 59.7,19.2 53.5,18.2 53.5,13.0 58.0,13.0 58.0,7.0 42.0,7.0 42.0,13.0 46.5,13.0 46.5,18.2 39.4,19.5 32.5,22.3 26.6,26.0 20.9,31.5 16.7,37.7 13.8,44.5 12.2,51.8 12.1,58.3 13.2,65.7 15.8,72.7 20.0,79.4 24.8,84.5 30.5,88.6 37.2,91.8 44.4,93.6 52.3,93.9 59.7,92.8 66.7,90.2 72.6,86.5 78.2,81.5 82.6,75.5 85.8,68.8 87.6,61.6 88.0,54.1ZM81.0,57.5 80.0,63.9 77.9,69.6 74.9,74.5 70.8,79.0 65.9,82.6 60.8,85.1 54.9,86.6 48.9,87.0 43.2,86.2 37.4,84.3 32.1,81.3 27.6,77.4 23.4,71.9 20.9,66.8 19.4,60.9 19.0,54.9 19.8,49.2 21.7,43.4 24.6,38.1 28.6,33.5 34.1,29.4 39.2,26.9 45.1,25.4 51.1,25.0 57.9,26.0 63.6,28.1 68.5,31.1 73.0,35.2 76.6,40.1 79.2,45.6 80.6,51.1 81.0,57.5ZM75.3,53.2 74.6,49.2 72.9,44.8 70.7,41.1 68.2,38.1 54.5,46.0 75.4,58.1 75.3,53.2ZM35.5,77.0 40.5,79.7 46.0,81.2 51.2,81.5 56.4,80.7 56.4,64.9 35.5,77.0ZM60.9,79.0 66.2,75.7 69.7,72.2 72.8,67.5 74.6,62.8 60.9,54.9 60.9,79.0ZM64.5,35.0 58.6,32.0 54.0,30.8 48.8,30.5 43.6,31.3 43.6,47.1 64.5,35.0ZM39.1,33.0 33.3,36.7 29.9,40.3 27.2,44.5 25.4,49.2 39.1,57.1 39.1,33.0ZM24.6,53.9 24.9,60.7 26.3,65.5 29.0,70.4 31.8,73.9 45.5,66.0 24.6,53.9Z"/></svg>Smart Intervalometer</h1>
 <div class=card><div id=st>…</div><div class=sub id=info></div><div class=sub id=meas></div></div>
 <div class=card>
-<label>Mode<select id=mode onchange=vis()><option value=0>Interval</option><option value=1>Lightning</option><option value=2>Genie sync</option></select></label>
+<label>Mode<select id=mode onchange=vis()><option value=0>Interval</option><option value=1>Lightning</option><option value=2>Genie sync</option><option value=3>Remote</option></select></label>
 <label>Camera link<select id=link onchange=vis()><option value=0>Cable</option><option value=1>Bluetooth</option></select></label>
 <div class=ble><div class=sub id=bles></div>
 <button class=test onclick="save().then(()=>fetch('/pair',{method:'POST'}))">Pair camera</button>
@@ -670,10 +675,14 @@ const B=['bulb','expRamp','autoRamp','wifiOn','ledOn'];
 function show(c,on,d){document.querySelectorAll('.'+c).forEach(e=>e.style.display=on?(d||'flex'):'none')}
 function vis(){const m=+mode.value,b=bulb.checked&&m!=1;
  show('ble',link.value=='1','block');show('iv',m==0);show('lt',m==1);show('nl',m!=1);
- show('bulb',b);show('aut',b&&autoRamp.checked);show('man',b&&!autoRamp.checked);est_()}
+ show('bulb',b);show('aut',b&&autoRamp.checked);show('man',b&&!autoRamp.checked);
+ if(m==3){['shots','delayS','autoRamp','expEndS','maxStepEv','holdShots','rampShots','expRamp'].forEach(i=>document.getElementById(i).closest('label').style.display='none');focusMs.closest('label').style.display='flex'}
+ else{['shots','delayS'].forEach(i=>document.getElementById(i).closest('label').style.display='flex')}
+ est_()}
 function est_(){const n=+shots.value,i=+intervalS.value,m=+mode.value;let s='';
  if(m==1)s='Hold focus is on while watching. Use manual focus. Works best at dusk and night.';
  if(m==2)s='Set the Genie exposure time longer than your longest exposure.';
+ if(m==3){est.innerHTML='Press the button once = 1 photo'+(bulb.checked?` of ${(+expStartS.value).toFixed(1)} s (bulb). Press again to stop it early.`:'.');return}
  if(m==0&&n>0){const t=n*i;s=`Run time ≈ ${Math.floor(t/3600)}h ${Math.round(t%3600/60)}m · ${(n/25).toFixed(1)} s of video @25fps`}
  if(bulb.checked&&m!=1){const a=Math.max(.1,+expStartS.value),b=Math.max(.1,+expEndS.value);
   if(autoRamp.checked)s+='<br>Auto ramp: the exposure follows the light sensor, from the start exposure up to the longest.';
@@ -738,7 +747,7 @@ template <typename Getter>
 void applyConfig(Getter get) {
   String v;
   bool wifiWas = cfg.wifiOn;
-  if (get("mode", v))      cfg.mode = (uint8_t)constrain(v.toInt(), 0L, 2L);
+  if (get("mode", v))      cfg.mode = (uint8_t)constrain(v.toInt(), 0L, 3L);
   if (get("intervalS", v)) cfg.intervalS = max(0.5f, v.toFloat());
   if (get("shots", v))     cfg.shots = (uint32_t)max(0L, v.toInt());
   if (get("delayS", v))    cfg.delayS = max(0.0f, v.toFloat());
